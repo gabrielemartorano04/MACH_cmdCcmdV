@@ -724,13 +724,38 @@ def _world_doctors(chat: list[Message]) -> dict[str, dict[str, str]]:
     return doctors
 
 
+def _agenda_local(at: datetime) -> datetime:
+    try:
+        return at.astimezone(ZoneInfo("Europe/Rome"))
+    except ZoneInfoNotFoundError:
+        return at
+
+
+def _weekday_slot(slot: dict[str, str], at: datetime | None = None) -> bool:
+    if at is None:
+        at = _when(slot.get("at") or slot.get("agenda_date") or "")
+    if at is None or _agenda_local(at).weekday() >= 5:
+        return False
+    weekend = {"sat", "sun", "sab", "dom"}
+    return not any(slot.get(key, "").strip().lower()[:3] in weekend for key in ("day", "agenda_day"))
+
+
+def _after_agenda_days(now: datetime, days: int) -> datetime:
+    deadline = _agenda_local(now)
+    while days:
+        deadline += timedelta(days=1)
+        if deadline.weekday() < 5:
+            days -= 1
+    return deadline
+
+
 def _slot_day(slot: dict[str, str], at: datetime | None = None) -> str:
     day = slot.get("day") or slot.get("agenda_day")
     if day:
         return day.lower()
     if at is None:
         at = _when(slot.get("at") or slot.get("agenda_date") or "")
-    return ("mon", "tue", "wed", "thu", "fri", "sat", "sun")[at.weekday()] if at else ""
+    return ("mon", "tue", "wed", "thu", "fri", "sat", "sun")[_agenda_local(at).weekday()] if at else ""
 
 
 def _preference_penalty(
@@ -763,7 +788,7 @@ def fitting(
         end_of_day = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
         horizon = end_of_day - timedelta(microseconds=1)
     elif priority in _DEADLINE_DAYS:
-        horizon = now + timedelta(days=_DEADLINE_DAYS[priority])
+        horizon = _after_agenda_days(now, _DEADLINE_DAYS[priority])
     else:
         horizon = None
 
@@ -787,7 +812,7 @@ def fitting(
             continue
         if slot.get("urgent_reserve", "").lower() == "true" and priority != "U":
             continue
-        if at <= now or (horizon is not None and at > horizon):
+        if not _weekday_slot(slot, at) or at <= now or (horizon is not None and at > horizon):
             continue
         doctor = (doctors or {}).get(doctor_id, {})
         languages = _languages(slot, doctor)
@@ -2378,7 +2403,7 @@ async def _facility_consent(city: City, message: Message, chat: list[Message], h
 
 async def _partner_offer_current(city: City, message: Message, offer: dict[str, str], chat: list[Message]) -> bool:
     limit = _when(offer.get("expiry") or offer.get("agenda_date") or "")
-    if limit is None or not await _say(city, LEDGER, "agenda"):
+    if limit is None or not _weekday_slot(offer) or not await _say(city, LEDGER, "agenda"):
         return False
     previous = {row.msg_id for row in chat}
     try:
@@ -2441,6 +2466,15 @@ async def _on_confirm(
             await _booking_notice(city, chat, message.sender, note)
             return
         citizen = message.sender
+        if not _weekday_slot(offer):
+            note = (
+                "Appointments are available Monday through Friday. I will look for a weekday slot."
+                if english else "Gli appuntamenti sono disponibili dal lunedì al venerdì. Cerco uno slot feriale."
+            )
+            if not _we(chat, agent, f"offer_id={offer_id}", to=citizen, word="cancel"):
+                await _say(city, citizen, f"cancel offer_id={offer_id} reason=facility_unavailable {note}")
+            await _advance(city, message, chat, fixed=fixed, replacing=True)
+            return
         facility = offer.get("facility")
         number = offer.get("prescription_number")
         request_id = offer.get("request_id")
@@ -2475,6 +2509,8 @@ async def _on_confirm(
         citizen = fields.get("citizen")
         number = fields.get("prescription_number")
         if facility != agent or not _valid_token(citizen) or not citizen.startswith("citizen:"):
+            return
+        if isinstance(fields.get("agenda_date"), str) and not _weekday_slot({"agenda_date": fields["agenda_date"]}):
             return
         peer_offer = _inbound_partner_offer(chat, agent, message, offer_id, slot)
         searched = any(
