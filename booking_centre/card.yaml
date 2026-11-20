@@ -1,0 +1,14 @@
+agent_id: agent:q6s5nm3h5dq5
+team: team:cmdccmdv
+name: booking_centre
+version: 1.0.1
+cap_versions:
+  - "1.0"
+profiles:
+  - mhm/1.0
+role: booking_centre
+capabilities:
+  - booking_centre
+no_clinical_advice: true
+endpoints:
+  mailbox: agent:q6s5nm3h5dq5
