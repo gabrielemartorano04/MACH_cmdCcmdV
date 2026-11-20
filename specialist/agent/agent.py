@@ -29,7 +29,8 @@ from city_sdk.city import LEDGER, CapError, City, Message, Need, OutOfScope, cli
 
 ROLES = ("booking_centre", "gp", "hospital", "specialist_care", "family_counseling")
 _MAX_PAGE = 8
-_OFFER_LIMIT = 3
+_OFFER_LIMIT = 5
+_PREFERRED_LEAD = timedelta(minutes=45)
 _FACILITY_SERVICES = {
     "VIS-FIS": "hospital.physiatry",
     "VIS-CARD": "specialist_care.cardiology",
@@ -669,7 +670,7 @@ def fitting(
     else:
         horizon = None
 
-    chosen: list[tuple[int, datetime, str, dict[str, str]]] = []
+    chosen: list[tuple[int, bool, datetime, str, dict[str, str]]] = []
     slots: dict[str, dict[str, str]] = {}
     for line in lines:
         slot = fields_of(line)
@@ -695,9 +696,9 @@ def fitting(
         if lang and _service_language(lang) not in _languages(slot, doctor):
             continue
         penalty = _preference_penalty(slot, _slot_day(slot, at), gender, days, doctor)
-        chosen.append((penalty, at, slot_id, slot))
-    chosen.sort(key=lambda item: item[:3])
-    return [slot for _, _, _, slot in chosen]
+        chosen.append((penalty, at - now < _PREFERRED_LEAD, at, slot_id, slot))
+    chosen.sort(key=lambda item: item[:4])
+    return [slot for _, _, _, _, slot in chosen]
 
 
 def _diverse_offers(
@@ -759,12 +760,12 @@ def _prescription_text(number: str, procedure: str, priority: str, *, english: b
         return (
             f"prescription prescription_number={number} procedure={procedure} priority={priority} "
             f"Your prescription for {proc_en} (priority {priority}: {prio_en}) has been issued. "
-            "You can now contact the Booking Centre with this prescription number to book your slot."
+            "Your prescription number is ready for the appointment search."
         )
     return (
         f"prescription prescription_number={number} procedure={procedure} priority={priority} "
         f"Ho emesso la ricetta per {proc_it} con priorità {priority} ({prio_it}). "
-        "Può ora rivolgersi al Centro Prenotazioni con questo numero di ricetta per scegliere lo slot."
+        "La ricetta è pronta per la ricerca di un appuntamento."
     )
 
 
@@ -931,13 +932,14 @@ async def _announce(city: City, message: Message, chat: list[Message], agent: st
         if not procedure or not priority:
             return
         citizen_text = next((row.text for row in reversed(chat) if row.sender == citizen), "")
-        await _say(
-            city,
-            citizen,
-            _prescription_text(
-                number, procedure, priority, english=_is_english(citizen_text, _lang(chat))
-            ),
-        )
+        english = _is_english(citizen_text, _lang(chat))
+        text = _prescription_text(number, procedure, priority, english=english)
+        if _free_preference(chat, "lang") or _free_preference(chat, "days"):
+            text += (
+                " I noted your preference. It can help narrow the appointment search."
+                if english else " Ho preso nota della preferenza che mi ha indicato per la ricerca dell’appuntamento."
+            )
+        await _say(city, citizen, text)
         return
 
 
@@ -952,11 +954,21 @@ def _ledger(chat: list[Message], head: str) -> dict[str, str] | None:
     return found
 
 
+def _slot_search_history(chat: list[Message]) -> list[Message]:
+    for index in range(len(chat) - 1, -1, -1):
+        row = chat[index]
+        if row.recipient == LEDGER and first_word(row.text) == "world" and fields_of(row.text).get("page") == "1":
+            return chat[index:]
+    return chat
+
+
 def _all_slot_pages(chat: list[Message]) -> list[str]:
     return [
         row.text
-        for row in chat
+        for row in _slot_search_history(chat)
         if row.sender == LEDGER and first_word(row.text) in {"slots", "world"}
+        and (fields_of(row.text.splitlines()[0]).get("page")
+             or "slot_id=" in row.text or "slots=" in row.text)
     ]
 
 
@@ -984,7 +996,7 @@ def _has_page(chat: list[Message], wanted_page: int) -> bool:
 def _asked(chat: list[Message], agent: str, procedure: str, page: int) -> bool:
     token = f"page={page}"
     proc = f"procedure={procedure}"
-    for row in chat:
+    for row in _slot_search_history(chat):
         if row.sender == agent and token in row.text.split() and proc in row.text.split():
             return True
     return False
@@ -1042,13 +1054,65 @@ def _citizen_fields(message: Message) -> dict[str, object]:
     return fields
 
 
+_FREE_LANGUAGE = {
+    "en": r"\b(?:english|inglese|anglofon\w*)\b",
+    "it": r"\b(?:italian[oa]?|italian[- ]speaking)\b",
+    "fr": r"\b(?:french|francese)\b",
+    "es": r"\b(?:spanish|spagnolo)\b",
+    "de": r"\b(?:german|tedesco)\b",
+}
+_FREE_DAYS = {
+    "mon": r"lunedi|monday", "tue": r"martedi|tuesday", "wed": r"mercoledi|wednesday",
+    "thu": r"giovedi|thursday", "fri": r"venerdi|friday",
+}
+
+
 def _preference(chat: list[Message], *keys: str) -> object | None:
     for row in reversed(chat):
-        if row.sender.startswith("citizen:") and understood(row).type in {"need.request", "data.response"}:
-            fields = _citizen_fields(row)
-            for key in keys:
-                if key in fields:
-                    return fields[key]
+        if not row.sender.startswith("citizen:") or understood(row).type not in {"need.request", "data.response"}:
+            continue
+        fields = _citizen_fields(row)
+        for key in keys:
+            if key in fields:
+                return fields[key]
+    return None
+
+
+def _free_preference(chat: list[Message], key: str) -> str | list[str] | None:
+    for row in reversed(chat):
+        if not row.sender.startswith("citizen:"):
+            continue
+        text = row.text.lower().translate(str.maketrans("àèéìòù", "aeeiou"))
+        clauses = [clause for clause in _subclauses(text) if not _NEGATION_RE.search(clause)]
+        if key == "lang":
+            for clause in clauses:
+                if not re.search(r"\b(?:medico|doctor|dottoress[ae]|lingua|parl\w*|speak\w*|prefer\w*)\b", clause):
+                    continue
+                for lang, pattern in _FREE_LANGUAGE.items():
+                    if re.search(pattern, clause):
+                        return lang
+        elif key == "gender":
+            for clause in clauses:
+                if re.search(r"\b(?:dottoressa|medic[oa] donna|female doctor|woman doctor)\b", clause):
+                    return "f"
+                if re.search(r"\b(?:medico uomo|male doctor|man doctor)\b", clause):
+                    return "m"
+        elif key == "days":
+            days = [
+                day for day, pattern in _FREE_DAYS.items()
+                if any(re.search(rf"\b(?:{pattern})\b", clause) for clause in clauses)
+            ]
+            if days:
+                return days
+    return None
+
+
+def _booking_preference(chat: list[Message], key: str, *aliases: str) -> object | None:
+    for row in reversed(chat):
+        if row.sender.startswith("citizen:"):
+            value = _preference([row], *aliases, key) or _free_preference([row], key)
+            if value:
+                return value
     return None
 
 
@@ -1060,7 +1124,7 @@ def _number(chat: list[Message]) -> str | None:
 
 
 def _lang(chat: list[Message]) -> str:
-    value = _preference(chat, "lang")
+    value = _booking_preference(chat, "lang")
     if isinstance(value, str) and value:
         return value.lower()
     recent = next((row.text for row in chat if row.sender.startswith("citizen:")), "")
@@ -1069,12 +1133,12 @@ def _lang(chat: list[Message]) -> str:
 
 
 def _gender(chat: list[Message]) -> str | None:
-    value = _preference(chat, "gender_preference", "gender")
+    value = _booking_preference(chat, "gender", "gender_preference")
     return value.lower() if isinstance(value, str) and value.lower() in {"m", "f"} else None
 
 
 def _days(chat: list[Message]) -> set[str] | None:
-    value = _preference(chat, "days", "preferred_days")
+    value = _booking_preference(chat, "days", "preferred_days")
     parts = re.split(r"[/,|;]+", value) if isinstance(value, str) else value
     if not isinstance(parts, (list, tuple)):
         return None
@@ -1197,6 +1261,10 @@ def _offer_line(slot: dict[str, str], number: str | None, priority: str | None) 
         parts.append(f"priority={priority}")
     if number:
         parts.append(f"prescription_number={number}")
+    if slot.get("request_id"):
+        parts.append(f"request_id={slot['request_id']}")
+    if slot.get("partner_offer_id"):
+        parts.append(f"partner_offer_id={slot['partner_offer_id']}")
     return " ".join(parts)
 
 
@@ -1282,6 +1350,304 @@ def _sent(key: str) -> _Sent:
     return entry
 
 
+def _valid_token(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_:.-]{1,150}", value) is not None
+
+
+def _remote_searches(chat: list[Message], agent: str, request_id: str) -> set[str]:
+    return {
+        row.recipient for row in chat
+        if row.sender == agent and row.recipient.startswith("agent:")
+        and first_word(row.text) == "need.request"
+        and fields_of(row.text).get("request_id") == request_id
+    }
+
+
+def _is_later(before: Message, after: Message) -> bool:
+    earlier, later = _when(before.sent_at), _when(after.sent_at)
+    return earlier is None or later is None or earlier <= later
+
+
+def _search_for_response(
+    chat: list[Message], agent: str, response: Message
+) -> str | None:
+    """Correlate a reply with the latest search to this peer in this case."""
+    if not response.need_id or response.recipient != agent:
+        return None
+    searches: list[str] = []
+    response_ids = {
+        fields_of(line)["request_id"] for line in response.text.splitlines()
+        if "request_id" in fields_of(line)
+    }
+    if len(response_ids) > 1:
+        return None
+    for row in chat:
+        if row.msg_id == response.msg_id:
+            break
+        if (
+            row.need_id == response.need_id and row.sender == agent
+            and row.recipient == response.sender and first_word(row.text) == "need.request"
+            and _is_later(row, response)
+        ):
+            identifier = fields_of(row.text).get("request_id")
+            if identifier and identifier not in searches:
+                searches.append(identifier)
+    else:
+        return None
+    if not searches:
+        return None
+    if response_ids:
+        return searches[-1] if searches[-1] in response_ids else None
+    # The documented offer/cancel payload permits omitting the search ID.
+    # Only one search in this peer's conversation can supply that missing ID.
+    return searches[0] if len(searches) == 1 else None
+
+
+def _remote_responses(
+    chat: list[Message], agent: str, request_id: str, peers: set[str]
+) -> list[Message]:
+    replies: list[Message] = []
+    terminal: set[str] = set()
+    for row in chat:
+        act = first_word(row.text)
+        if row.sender not in peers or row.sender in terminal or act not in {"offer", "cancel"}:
+            continue
+        if _search_for_response(chat, agent, row) != request_id:
+            continue
+        replies.append(row)
+        if act == "cancel" and not fields_of(row.text).get("offer_id"):
+            terminal.add(row.sender)
+    return replies
+
+
+def _world_route(chat: list[Message]) -> tuple[set[str], str, int | None]:
+    local: set[str] = set()
+    partner = ""
+    district = None
+    for row in chat:
+        if row.sender != LEDGER or first_word(row.text) not in {"world", "slots", "catalogue", "rules"}:
+            continue
+        for line in row.text.splitlines():
+            fields = fields_of(line)
+            facility = fields.get("facility") or (
+                fields.get("agent_id") if first_word(line) == "facility" else None
+            )
+            if facility and facility.startswith("agent:"):
+                local.add(facility)
+            partner = (fields.get("partner_agent_id") or fields.get("partner_asst")
+                       or fields.get("ring_partner") or fields.get("partner") or partner)
+            value = fields.get("partner_district", "")
+            if value.isdecimal():
+                district = int(value)
+    return local, partner, district
+
+
+def _remote_slot_lines(
+    responses: list[Message], request_id: str, procedure: str
+) -> list[str]:
+    slots: dict[tuple[str, str], str] = {}
+    withdrawn: set[tuple[str, str]] = set()
+    for row in responses:
+        if first_word(row.text) == "cancel":
+            target = fields_of(row.text).get("offer_id")
+            if target:
+                withdrawn.add((row.sender, target))
+            for key in list(slots):
+                if key[0] == row.sender and (not target or target == key[1]):
+                    del slots[key]
+            continue
+        for line in row.text.splitlines():
+            fields = fields_of(line)
+            if (
+                fields.get("request_id", request_id) == request_id and fields.get("facility") == row.sender
+                and fields.get("procedure") == procedure and _valid_token(fields.get("slot_id"))
+                and _valid_token(fields.get("offer_id"))
+            ):
+                metadata = "" if "request_id" in fields else f" request_id={request_id}"
+                key = (row.sender, fields["offer_id"])
+                if key not in withdrawn:
+                    slots.setdefault(key, line + metadata + f" partner_offer_id={fields['offer_id']}")
+    return list(slots.values())
+
+
+def _remote_offer_active(chat: list[Message], agent: str, need_id: str | None, offer: dict[str, str]) -> bool:
+    peer, request_id = offer["facility"], offer["request_id"]
+    active = [
+        fields_of(row.text).get("request_id") for row in chat
+        if row.need_id == need_id and row.sender == agent and row.recipient == peer
+        and first_word(row.text) == "need.request" and fields_of(row.text).get("request_id")
+    ]
+    if not need_id or not active or active[-1] != request_id:
+        return False
+    replies = _remote_responses(chat, agent, request_id, {peer})
+    return any(
+        fields_of(line).get("slot_id") == offer.get("slot_id")
+        and fields_of(line).get("partner_offer_id") == offer.get("partner_offer_id")
+        for line in _remote_slot_lines(replies, request_id, offer.get("procedure", ""))
+    )
+
+
+async def _partners(
+    city: City, chat: list[Message], need_id: str | None, procedure: str
+) -> list[str]:
+    service = _FACILITY_SERVICES.get(procedure)
+    if not service:
+        return []
+    local, partner, district = _world_route(chat)
+    if not (partner or district is not None) and not _exact(chat, city.agent_id, "world"):
+        if await _say(city, LEDGER, "world"):
+            chat = await _until(city, need_id, chat, lambda rows: (
+                len(_all_slot_pages(rows)) > len(_all_slot_pages(chat))
+                or _world_route(rows)[1:] != (partner, district)
+            ))
+            local, partner, district = _world_route(chat)
+    try:
+        peers = await asyncio.wait_for(city.find(service), timeout=2)
+    except (CapError, TimeoutError):
+        return []
+    eligible = [peer for peer in peers if peer.agent_id not in local | {city.agent_id}]
+    if partner or district is not None:
+        named = [
+            peer for peer in eligible
+            if (district is not None and peer.district == district)
+            or (partner and peer.agent_id == partner)
+        ]
+        if named:
+            eligible = named
+        elif district is not None or partner.startswith("agent:"):
+            return []
+    return [peer.agent_id for peer in sorted(eligible, key=lambda peer: peer.agent_id)[:3]]
+
+
+async def _cross_asst_search(
+    city: City, message: Message, chat: list[Message], *, procedure: str, priority: str,
+    number: str, now: datetime, taken: set[str], citizen: str, sent: "_Sent",
+    require_preferences: bool = False,
+    search_cycle: str = "",
+) -> bool:
+    agent = city.agent_id
+    if not message.need_id:
+        return False
+    digest = hashlib.sha256(
+        f"{agent}:{message.need_id}:{procedure}:{priority}:{search_cycle}".encode()
+    )
+    request_id = f"search-{digest.hexdigest()[:20]}"
+    peers = _remote_searches(chat, agent, request_id)
+    was_pending = bool(peers)
+    if not peers:
+        for peer in await _partners(city, chat, message.need_id, procedure):
+            service = _FACILITY_SERVICES[procedure]
+            request = f"need.request service_type={service} procedure={procedure} priority={priority} request_id={request_id}"
+            if await _say(city, peer, request):
+                peers.add(peer)
+    if not peers:
+        return False
+    if not _remote_responses(chat, agent, request_id, peers):
+        chat = await _until(
+            city, message.need_id, chat,
+            lambda rows: bool(_remote_responses(rows, agent, request_id, peers)),
+        )
+    responses = _remote_responses(chat, agent, request_id, peers)
+    slots = _remote_slot_lines(responses, request_id, procedure)
+    lang = _booking_preference(chat, "lang")
+    gender, days = _gender(chat), _days(chat)
+    doctors = _world_doctors(chat)
+    eligible = fitting(
+        slots, now=now, priority=priority, lang=lang if isinstance(lang, str) else "",
+        gender=gender, days=days, procedure=procedure, doctors=doctors,
+    )
+    usable = [
+        slot for slot in eligible if slot["slot_id"] not in taken
+        and (not require_preferences or not _preference_penalty(
+            slot, _slot_day(slot), gender, days, doctors.get(slot["doctor_id"], {})
+        ))
+    ]
+    batch = _diverse_offers(usable, gender=gender, days=days, doctors=doctors)
+    if batch:
+        english = _lang(chat).startswith("en")
+        text = _combined_offer_message(
+            batch, number, priority, english=english,
+            addresses=await _facility_addresses(city, {slot["facility"] for slot in batch}, procedure),
+        )
+        if await _say(city, citizen, text):
+            sent.offers.update(
+                slot["slot_id"] for slot in batch if f"slot_id={slot['slot_id']}" in text.split()
+            )
+        return True
+    if not require_preferences and {row.sender for row in responses} != peers and not (
+        was_pending and message.sender == citizen
+    ):
+        await _booking_notice(
+            city, chat, citizen, "I am checking with nearby facilities." if _lang(chat).startswith("en")
+            else "Sto verificando la disponibilità presso altre strutture."
+        )
+        return True
+    return False
+
+
+async def _answer_partner_search(
+    city: City, message: Message, chat: list[Message], *, reports: bool,
+) -> None:
+    criteria = fields_of(message.text)
+    procedure, priority = criteria.get("procedure", ""), criteria.get("priority", "")
+    request_id = criteria.get("request_id")
+    supported = "VIS-CARD" if reports else "VIS-FIS"
+    if (
+        not _valid_token(request_id) or procedure != supported
+        or criteria.get("service_type") != _FACILITY_SERVICES[supported] or priority not in {"U", "B", "D"}
+    ):
+        return
+    agent = city.agent_id
+    request_token = f"request_id={request_id}"
+    if any(_we(chat, agent, request_token, to=message.sender, word=act) for act in ("offer", "cancel")):
+        return
+    if not _has_agenda(chat) and not _exact(chat, agent, "agenda"):
+        await _say(city, LEDGER, "agenda")
+    if not _asked(chat, agent, procedure, 1):
+        await _say(city, LEDGER, f"world procedure={procedure} page=1")
+    chat = await _until(
+        city, message.need_id, chat, lambda rows: _has_agenda(rows) and _latest_slots(rows) is not None
+    )
+    agenda = _ledger(chat, "agenda") or {}
+    now = _when(agenda.get("agenda_now", ""))
+    if now is not None:
+        while True:
+            lines = [line for page in _all_slot_pages(chat) for line in page.splitlines()]
+            slots = fitting(lines, now=now, priority=priority, lang="", procedure=procedure, facility=agent)
+            current, total = _page(_latest_slots(chat) or "")
+            if len(slots) >= _OFFER_LIMIT or current >= min(total, _MAX_PAGE):
+                break
+            next_page = current + 1
+            if not _asked(chat, agent, procedure, next_page):
+                await _say(city, LEDGER, f"world procedure={procedure} page={next_page}")
+            chat = await _until(city, message.need_id, chat, lambda rows: _has_page(rows, next_page))
+            if not _has_page(chat, next_page):
+                break
+        doctors = _world_doctors(chat)
+        if slots and any(not _languages(slot, doctors.get(slot["doctor_id"], {})) for slot in slots):
+            if not _exact(chat, agent, "catalogue") and await _say(city, LEDGER, "catalogue"):
+                chat = await _until(city, message.need_id, chat, lambda rows: (
+                    _world_doctors(rows) != doctors or _ledger(rows, "catalogue") is not None
+                ))
+                doctors = _world_doctors(chat)
+        batch = _diverse_offers(slots, gender=None, days=None, doctors=doctors)
+        if batch:
+            offers = []
+            for slot in batch:
+                doctor = doctors.get(slot["doctor_id"], {})
+                fields = [_offer_line(slot, None, priority), request_token]
+                languages = sorted(_languages(slot, doctor))
+                gender = _doctor_gender(slot, doctor)
+                if languages:
+                    fields.append("languages=" + "/".join(languages))
+                if gender:
+                    fields.append(f"doctor_gender={gender}")
+                offers.append(" ".join(fields))
+            await _say(city, message.sender, "offer\n" + "\n".join(offers))
+            return
+    await _say(city, message.sender, f"cancel {request_token} reason=no_capacity")
+
+
 async def _desk(
     city: City,
     message: Message,
@@ -1301,11 +1667,33 @@ async def _desk(
     if act == "booking.receipt" and message.sender.startswith("agent:"):
         await _forward_receipt(city, message, chat)
         return
-    if act == "cancel" and message.sender.startswith("agent:"):
-        await _partner_cancel(city, message, chat, fixed=fixed)
+    if act in {"offer", "cancel"} and message.sender.startswith("agent:"):
+        if act == "cancel" and fields_of(message.text).get("offer_id"):
+            await _partner_cancel(city, message, chat, fixed=fixed)
+        elif _search_for_response(chat, city.agent_id, message):
+            await _advance(
+                city, message, chat, fixed=fixed,
+                replacing=bool(_sent(message.need_id or message.msg_id).trigger),
+            )
+        return
+    if message.sender.startswith("citizen:") and await _resolve_cross_consent(city, message, chat):
+        return
+    if message.sender == LEDGER and first_word(message.text) == "rules":
+        await _resume_cross_confirmation(city, message, chat)
         return
     if message.sender == LEDGER or message.sender.startswith("citizen:"):
-        await _advance(city, message, chat, fixed=fixed, replacing=False)
+        asks_again = message.sender.startswith("citizen:") and bool(_offered(chat, city.agent_id)) and (
+            bool(re.search(
+                r"\b(?:altr[ei]|altro|alternativ\w*|divers\w*|other|different|later|earlier)\b",
+                message.text, re.IGNORECASE,
+            ))
+            or (any(_booking_preference([message], key) for key in ("lang", "gender", "days"))
+                and not any(
+                    row.msg_id != message.msg_id and row.sender == message.sender
+                    and row.text == message.text for row in chat
+                ))
+        )
+        await _advance(city, message, chat, fixed=fixed, replacing=asks_again)
 
 
 async def _advance(
@@ -1421,6 +1809,21 @@ async def _advance_alone(
         if await _ask_booking_data(city, message, chat, citizen, fields, note):
             return
 
+    sent = _sent(key)
+    if replacing and message.sender != LEDGER and first_word(message.text) != "offer":
+        trigger = fields_of(message.text).get("offer_id") or message.msg_id
+        if sent.trigger != trigger:
+            sent.trigger, sent.again = trigger, set()
+            previous = {row.msg_id for row in chat}
+            await _say(city, LEDGER, "agenda")
+            await _say(city, LEDGER, f"world procedure={procedure} page=1")
+            chat = await _until(
+                city, message.need_id, chat,
+                lambda rows: any(
+                    row.msg_id not in previous and row.sender == LEDGER
+                    and first_word(row.text) in {"world", "slots"} for row in rows
+                ),
+            )
     if not _has_agenda(chat) and not _exact(chat, agent, "agenda"):
         await _say(city, LEDGER, "agenda")
     if _latest_slots(chat) is None and not _asked(chat, agent, procedure, 1):
@@ -1438,13 +1841,10 @@ async def _advance_alone(
         )
         return
 
-    sent = _sent(key)
     if replacing:
-        trigger = fields_of(message.text).get("offer_id") or message.msg_id
-        if sent.trigger != trigger:
-            sent.trigger = trigger
-            sent.again = set()
         taken = _withdrawn(chat, agent) | sent.again
+        if message.sender == citizen and first_word(message.text) not in {"confirm", "consent"}:
+            taken |= _offered(chat, agent) | sent.offers
     else:
         taken = _offered(chat, agent) | sent.offers
         if taken:
@@ -1452,7 +1852,7 @@ async def _advance_alone(
 
     gender = _gender(chat)
     pref_days = _days(chat)
-    requested_language = _preference(chat, "lang")
+    requested_language = _booking_preference(chat, "lang")
     doctor_language = requested_language if isinstance(requested_language, str) else ""
     own_facility = agent if fixed == "CONS-GIN" else None
 
@@ -1503,6 +1903,12 @@ async def _advance_alone(
         if not _has_page(chat, next_page):
             break
 
+    if fixed is None and number and priority and not fully_matched and await _cross_asst_search(
+        city, message, chat, procedure=procedure, priority=priority, number=number,
+        now=now, taken=taken, citizen=citizen, sent=sent, require_preferences=bool(batch),
+        search_cycle=sent.trigger if replacing else "",
+    ):
+        return
     if batch:
         addresses = await _facility_addresses(city, {slot["facility"] for slot in batch}, procedure)
         text_out = _combined_offer_message(
@@ -1563,6 +1969,182 @@ async def _offer_waiting_list(
         sent.offers.add(offer_id)
 
 
+def _p2_status(text: str) -> bool | None:
+    if first_word(text) != "rules":
+        return None
+    fields = fields_of(text)
+    for key in ("p2", "P2", "cross_asst"):
+        value = fields.get(key, "").lower()
+        if value in {"true", "on", "active", "enabled", "1"}:
+            return True
+        if value in {"false", "off", "inactive", "disabled", "0"}:
+            return False
+    # Some list replies put spaces after separators. Never read a reply
+    # mentioning P2 as inactive without a recognized explicit off flag.
+    if re.search(r"\bP2\b", text, re.IGNORECASE):
+        return True
+    for key in ("active", "active_rules", "rules"):
+        if key in fields:
+            active = set(re.split(r"[/,|;+]+", fields[key].upper()))
+            if "P2" in active:
+                return True
+            if active <= {"P1", "P3", "NONE", "OFF", "NO", "FALSE", "0", "-", "[]"}:
+                return False
+    return False if text.strip().lower() in {"rules none", "rules no active rules"} else None
+
+
+def _rules_after_query(chat: list[Message], agent: str, need_id: str) -> bool | None:
+    query = None
+    policy = None
+    for row in chat:
+        if row.need_id != need_id:
+            continue
+        if row.sender == agent and row.recipient == LEDGER and row.text.strip() == "rules":
+            query, policy = row, None
+        elif query is not None and row.sender == LEDGER and row.recipient == agent and _is_later(query, row):
+            if first_word(row.text) == "rules":
+                policy = _p2_status(row.text)
+    return policy
+
+
+async def _read_p2(city: City, message: Message, chat: list[Message]) -> bool | None:
+    if not message.need_id:
+        return None
+    if message.sender == LEDGER and first_word(message.text) == "rules":
+        return _p2_status(message.text)
+    if not await _say(city, LEDGER, "rules"):
+        return None
+    fresh = await _until(
+        city, message.need_id, chat,
+        lambda rows: _rules_after_query(rows, city.agent_id, message.need_id) is not None,
+    )
+    return _rules_after_query(fresh, city.agent_id, message.need_id)
+
+
+def _latest_cross_question(chat: list[Message], agent: str, citizen: str, need_id: str) -> Message | None:
+    return next((
+        row for row in reversed(chat)
+        if row.need_id == need_id and row.sender == agent and row.recipient == citizen
+        and first_word(row.text) == "consent" and fields_of(row.text).get("purpose") == "cross_asst"
+    ), None)
+
+
+def _current_offer(chat: list[Message], agent: str, citizen: str, offer_id: str) -> dict[str, str]:
+    for row in reversed(chat):
+        if row.sender != agent or row.recipient != citizen:
+            continue
+        if first_word(row.text) == "cancel" and fields_of(row.text).get("offer_id") == offer_id:
+            return {}
+        if first_word(row.text) == "offer":
+            for line in row.text.splitlines():
+                fields = fields_of(line)
+                if fields.get("offer_id") == offer_id:
+                    return fields
+            return {}
+    return {}
+
+
+_CROSS_REFS: OrderedDict[tuple[str, str], tuple[str, str]] = OrderedDict()
+
+
+async def _fresh_cross_ref(
+    city: City, message: Message, question: Message, chat: list[Message], offer_id: str,
+) -> bool:
+    fields = _citizen_fields(message)
+    ref = fields.get("consent_ref")
+    if (
+        not message.need_id or message.need_id != question.need_id
+        or message.sender != question.recipient or message.recipient != city.agent_id
+        or understood(message).type != "consent" or fields.get("purpose") != "cross_asst"
+        or fields.get("offer_id") != offer_id or not _valid_token(ref) or not _is_later(question, message)
+    ):
+        return False
+    ids = [row.msg_id for row in chat]
+    if question.msg_id not in ids or message.msg_id not in ids or ids.index(question.msg_id) >= ids.index(message.msg_id):
+        return False
+    # Include other cases in the agent's visible history, also after a restart.
+    try:
+        history = await city.history()
+    except CapError:
+        return False
+    for row in [*chat, *history]:
+        if row.msg_id != message.msg_id and _citizen_fields(row).get("consent_ref") == ref:
+            return False
+    key = (city.agent_id, hashlib.sha256(ref.encode()).hexdigest())
+    binding = (message.need_id, offer_id)
+    if key in _CROSS_REFS:
+        return False
+    _CROSS_REFS[key] = binding
+    if len(_CROSS_REFS) > _SENT_NEEDS:
+        _CROSS_REFS.popitem(last=False)
+    return True
+
+
+async def _resolve_cross_consent(
+    city: City, message: Message, chat: list[Message], *, policy: bool | None = None,
+) -> bool:
+    if not message.need_id:
+        return False
+    question = _latest_cross_question(chat, city.agent_id, message.sender, message.need_id)
+    if question is None:
+        return understood(message).type == "consent"
+    offer_id = fields_of(question.text).get("offer_id", "")
+    offer = _current_offer(chat, city.agent_id, message.sender, offer_id)
+    if not offer.get("request_id"):
+        return understood(message).type == "consent"
+    act = understood(message).type
+    fields = _citizen_fields(message)
+    if any(
+        (sent.get("local_offer_id") or sent.get("offer_id")) == offer_id
+        for sent in _partner_confirmations(chat, city.agent_id, offer["facility"])
+    ):
+        return act == "consent"
+    if act == "consent" and _valid_token(fields.get("consent_ref")):
+        if policy is None:
+            policy = await _read_p2(city, message, chat)
+        if policy is False:
+            original = next((
+                row for row in reversed(chat[:chat.index(question)])
+                if row.sender == message.sender and row.need_id == message.need_id
+                and understood(row).type == "confirm" and _citizen_fields(row).get("offer_id") == offer_id
+            ), None)
+            if original is not None:
+                await _on_confirm(city, original, chat, hold_self=False, policy=False)
+        elif policy is True and await _fresh_cross_ref(city, message, question, chat, offer_id):
+            await _on_confirm(city, message, chat, hold_self=False, authorized_offer_id=offer_id)
+        return True
+    if act == "consent" and fields.get("purpose") not in (None, "cross_asst"):
+        return True
+    if act not in {"consent", "need.request", "data.response"}:
+        return False
+    await _offer_waiting_list(
+        city, message, chat, message.sender, message.need_id,
+        offer.get("procedure"), offer.get("prescription_number"), offer.get("priority"),
+    )
+    return True
+
+
+async def _resume_cross_confirmation(city: City, reply: Message, chat: list[Message]) -> None:
+    if not reply.need_id or _rules_after_query(chat, city.agent_id, reply.need_id) is None:
+        return
+    last_query = next((
+        row for row in reversed(chat)
+        if row.sender == city.agent_id and row.recipient == LEDGER and row.text.strip() == "rules"
+    ), None)
+    if last_query is None:
+        return
+    policy = _p2_status(reply.text)
+    for row in reversed(chat[:chat.index(last_query)]):
+        if row.need_id != reply.need_id or not row.sender.startswith("citizen:"):
+            continue
+        act = understood(row).type
+        if act == "confirm":
+            await _on_confirm(city, row, chat, hold_self=False, policy=policy)
+        elif act == "consent":
+            await _resolve_cross_consent(city, row, chat, policy=policy)
+        break
+
+
 async def _on_confirm(
     city: City,
     message: Message,
@@ -1570,14 +2152,18 @@ async def _on_confirm(
     *,
     hold_self: bool,
     fixed: str | None = None,
+    authorized_offer_id: str = "",
+    policy: bool | None = None,
 ) -> None:
     agent = city.agent_id
     fields = _citizen_fields(message)
-    offer_id = fields.get("offer_id")
+    offer_id = authorized_offer_id or fields.get("offer_id")
+    request_id = None
+    partner_offer_id = None
     consent = fields.get("consent_ref")
     from_citizen = message.sender.startswith("citizen:")
     if from_citizen:
-        offer = _our_offer(chat, agent, offer_id) if isinstance(offer_id, str) else {}
+        offer = _current_offer(chat, agent, message.sender, offer_id) if isinstance(offer_id, str) else {}
         english = _lang(chat).startswith("en")
         if offer.get("waiting_list") == "true":
             note = (
@@ -1597,6 +2183,34 @@ async def _on_confirm(
         citizen = message.sender
         facility = offer.get("facility")
         number = offer.get("prescription_number")
+        request_id = offer.get("request_id")
+        partner_offer_id = offer.get("partner_offer_id")
+        if request_id and not _remote_offer_active(chat, agent, message.need_id, offer):
+            await _booking_notice(
+                city, chat, citizen, "That option is no longer available. I will look for another."
+                if english else "Questa proposta non è più disponibile. Cerco un’alternativa."
+            )
+            await _advance(city, message, chat, fixed=fixed, replacing=True)
+            return
+        if request_id and not authorized_offer_id:
+            if policy is None:
+                policy = await _read_p2(city, message, chat)
+            if policy is None:
+                await _booking_notice(
+                    city, chat, citizen, "I am checking the rules for this booking."
+                    if english else "Sto verificando le regole per completare questa prenotazione."
+                )
+                return
+        if request_id and policy is True and not authorized_offer_id:
+            token = f"offer_id={offer_id}"
+            question = _latest_cross_question(chat, agent, citizen, message.need_id)
+            if question is None or fields_of(question.text).get("offer_id") != offer_id:
+                note = (
+                    "To reserve this slot at another facility, may I share the details needed to book it?"
+                    if english else "Per riservare lo slot presso un’altra ASST, posso condividere i dati necessari alla prenotazione?"
+                )
+                await _say(city, citizen, f"consent purpose=cross_asst {token} {note}")
+            return
         if not consent:
             note = (
                 "Please confirm this offer with its consent reference so I can reserve it for you."
@@ -1609,10 +2223,20 @@ async def _on_confirm(
         facility = fields.get("facility") or agent
         citizen = fields.get("citizen")
         number = fields.get("prescription_number")
+        request_id = fields.get("request_id")
+        if request_id and not any(
+            row.sender == agent and row.recipient == message.sender and first_word(row.text) == "offer"
+            and any(
+                fields_of(line).get("request_id") == request_id and fields_of(line).get("slot_id") == slot
+                for line in row.text.splitlines()
+            )
+            for row in chat
+        ):
+            return
         if facility != agent:
             return
 
-    if not all(isinstance(v, str) and v for v in (offer_id, slot, consent, facility, citizen)):
+    if not all(_valid_token(v) for v in (offer_id, slot, consent, facility, citizen)):
         return
     if not citizen.startswith("citizen:") or not facility.startswith("agent:"):
         return
@@ -1628,7 +2252,12 @@ async def _on_confirm(
             parts.extend((f"consent_ref={consent}", f"offer_id={offer_id}"))
             if not await _say(city, LEDGER, " ".join(parts)):
                 return
-        await _finish_booking(city, message, chat, slot, hold_self=hold_self)
+        try:
+            async with asyncio.timeout(8):
+                await _finish_booking(city, message, chat, slot, hold_self=hold_self)
+        except TimeoutError:
+            # A later Ledger event can still complete a hold already underway.
+            _LOG.info("care.booking.awaiting_ledger")
         return
     if not facility or not citizen:
         return
@@ -1644,6 +2273,14 @@ async def _on_confirm(
     ]
     if number:
         parts.append(f"prescription_number={number}")
+    appointment = offer.get("agenda_date") if from_citizen else None
+    if isinstance(appointment, str) and _when(appointment) is not None:
+        parts.append(f"agenda_date={appointment}")
+    if request_id:
+        parts.append(f"request_id={request_id}")
+        if _valid_token(partner_offer_id) and partner_offer_id != offer_id:
+            parts[1] = f"offer_id={partner_offer_id}"
+            parts.append(f"local_offer_id={offer_id}")
     sent_ok = await _say(city, facility, " ".join(parts))
     if not sent_ok:
         # Facility unreachable (e.g. TARGET_NOT_VISIBLE): do not retry 4xx; cancel & re-offer.
@@ -1676,7 +2313,8 @@ async def _forward_receipt(city: City, message: Message, chat: list[Message]) ->
     token = f"booking_id={booking_id}"
     if _we(chat, city.agent_id, token, to=citizen, word="booking.receipt"):
         return
-    offer = _our_offer(chat, city.agent_id, matching[-1].get("offer_id", ""))
+    match = matching[-1]
+    offer = _our_offer(chat, city.agent_id, match.get("local_offer_id") or match.get("offer_id", ""))
     offer.setdefault("facility", message.sender)
     text = await _receipt_text(city, booking_id, ledger_ref, offer, english=_lang(chat).startswith("en"))
     await _say(city, citizen, text)
@@ -1688,9 +2326,28 @@ async def _partner_cancel(
     fields = fields_of(message.text)
     offer_id = fields.get("offer_id", "")
     citizen = _citizen(chat)
-    confirmations = _partner_confirmations(chat, city.agent_id, message.sender)
-    if not offer_id or not any(sent.get("offer_id") == offer_id for sent in confirmations):
+    confirmations = []
+    for row in chat:
+        if row.msg_id == message.msg_id:
+            break
+        if (
+            row.sender == city.agent_id and row.recipient == message.sender
+            and row.need_id == message.need_id and message.need_id and first_word(row.text) == "confirm"
+            and _is_later(row, message)
+        ):
+            confirmations.append(fields_of(row.text))
+    request_id = fields.get("request_id")
+    matching = [
+        sent for sent in confirmations
+        if sent.get("offer_id") == offer_id
+        and (not request_id or sent.get("request_id") == request_id)
+    ]
+    if not offer_id or not matching or matching[-1] != confirmations[-1] or len({
+        (sent.get("request_id"), sent.get("slot_id")) for sent in matching
+    }) != 1:
         return
+    confirmed = matching[-1]
+    offer_id = confirmed.get("local_offer_id") or offer_id
     if (
         offer_id
         and citizen
@@ -1750,6 +2407,16 @@ async def _facility(
         await _on_checked_in(city, message, chat, reports=reports)
     elif message.sender == LEDGER and head == "reported":
         await _on_reported(city, message, chat)
+    elif reports and message.sender == LEDGER and head == "prescribed":
+        await _resume_follow_up(city, message, chat)
+    elif not hold_self and message.sender.startswith("agent:") and head == "need.request":
+        try:
+            async with asyncio.timeout(7):
+                await _answer_partner_search(city, message, chat, reports=reports)
+        except TimeoutError:
+            request_id = fields_of(message.text).get("request_id")
+            if _valid_token(request_id):
+                await _say(city, message.sender, f"cancel request_id={request_id} reason=availability_unconfirmed")
     elif understood(message).type == "checkin" and message.sender.startswith("citizen:"):
         await _on_checkin(city, message, chat, reports=reports)
     elif understood(message).type == "confirm":
@@ -1873,6 +2540,31 @@ async def _on_held(city: City, message: Message, chat: list[Message]) -> None:
     await _say(city, LEDGER, " ".join(parts))
 
 
+async def _facility_welcome(
+    city: City, chat: list[Message], citizen: str, slot_id: str, booking_id: str,
+) -> None:
+    marker = f"welcome_booking={booking_id}"
+    if _we(chat, city.agent_id, marker, to=citizen, word="welcome"):
+        return
+    for row in reversed(chat):
+        if row.sender != LEDGER and row.sender != city.agent_id and not (
+            row.recipient == city.agent_id and row.sender.startswith("agent:")
+            and first_word(row.text) == "confirm"
+        ):
+            continue
+        for line in row.text.splitlines():
+            slot = fields_of(line)
+            if slot.get("slot_id") == slot_id and (slot.get("at") or slot.get("agenda_date")):
+                english = _lang(chat).startswith("en")
+                details = _appointment_note(slot, _own_street(city), english=english)
+                note = (
+                    "We’ll be expecting you. Please bring your appointment receipt."
+                    if english else "La aspettiamo in struttura. Porti con sé la ricevuta di prenotazione."
+                )
+                await _say(city, citizen, f"welcome {marker} {details}. {note}")
+                return
+
+
 async def _on_committed(city: City, message: Message, chat: list[Message]) -> None:
     fields = fields_of(message.text)
     booking_id = fields.get("booking_id", "")
@@ -1912,7 +2604,10 @@ async def _on_committed(city: City, message: Message, chat: list[Message]) -> No
         details = f" slot_id={slot}" if slot else ""
         if confirmation.get("offer_id"):
             details += f" offer_id={confirmation['offer_id']}"
-        await _say(city, target, f"booking.receipt booking_id={booking_id} ledger_ref={ledger_ref}{details}")
+        if await _say(city, target, f"booking.receipt booking_id={booking_id} ledger_ref={ledger_ref}{details}"):
+            citizen = confirmation.get("citizen")
+            if citizen and citizen.startswith("citizen:") and slot:
+                await _facility_welcome(city, chat, citizen, slot, booking_id)
 
 
 async def _on_refused(
@@ -1989,6 +2684,45 @@ async def _on_checked_in(
         await _say(city, citizen, f"consent purpose=report_sharing {token} {note}")
 
 
+def _needs_follow_up(chat: list[Message], citizen: str, booking_id: str) -> bool:
+    for row in chat:
+        if row.sender not in {citizen, LEDGER}:
+            continue
+        fields = _citizen_fields(row)
+        if fields.get("booking_id") not in (None, booking_id):
+            continue
+        if any(fields.get(key) in (True, "true", "yes", "1") for key in ("follow_up", "follow_up_required", "needs_follow_up")):
+            return True
+        if row.sender == citizen and any(
+            not _NEGATION_RE.search(clause) and re.search(
+                r"\b(?:mi serve|vorrei|ho bisogno di|i need|could i have|i would like)\b.{0,40}"
+                r"\b(?:ricetta di controllo|follow[- ]up prescription|prescrizione di controllo)\b",
+                clause, re.IGNORECASE,
+            )
+            for clause in _subclauses(row.text)
+        ):
+            return True
+    return False
+
+
+async def _resume_follow_up(city: City, reply: Message, chat: list[Message]) -> None:
+    number = fields_of(reply.text).get("prescription_number")
+    if not number:
+        return
+    request = next((
+        row for row in reversed(chat)
+        if row.sender == city.agent_id and row.recipient == LEDGER and first_word(row.text) == "prescribe"
+        and fields_of(row.text).get("prescription_number") == number
+        and fields_of(row.text).get("follow_up_of")
+    ), None)
+    if request is None:
+        return
+    citizen = fields_of(request.text).get("patient")
+    response = next((row for row in reversed(chat) if row.sender == citizen), None)
+    if response is not None:
+        await _report_consent(city, response, chat)
+
+
 async def _report_consent(city: City, message: Message, chat: list[Message]) -> None:
     for row in reversed(chat):
         if row.sender != city.agent_id or row.recipient != message.sender:
@@ -2008,6 +2742,26 @@ async def _report_consent(city: City, message: Message, chat: list[Message]) -> 
     if first_word(message.text) == "consent" and fields.get("purpose", "report_sharing") == "report_sharing":
         consent = fields.get("consent_ref", "")
     report = f"report {token} outcome_code=VISIT"
+    if _needs_follow_up(chat, message.sender, booking_id):
+        digest = hashlib.sha256(f"{city.agent_id}:{booking_id}".encode()).hexdigest()[:24].upper()
+        number = f"prescription_number-FU-{digest}"
+        rx_token = f"prescription_number={number}"
+        if not _we(chat, city.agent_id, rx_token, to=LEDGER, word="prescribe"):
+            procedure, priority = _PROTOCOLS["SYM-FOLLOWUP"]
+            request = (
+                f"prescribe patient={message.sender} procedure={procedure} priority={priority} "
+                f"{rx_token} follow_up_of={booking_id}"
+            )
+            if not await _say(city, LEDGER, request):
+                return
+        approved = _latest(chat, "prescribed", rx_token)
+        if approved is None:
+            found = await _await_line(city, message.need_id, chat, "prescribed", rx_token, op="prescribe")
+            if found is None:
+                return
+            approved, chat = found
+        if first_word(approved.text) == "prescribed":
+            report += f" follow_up_prescription_number={number}"
     if consent:
         report += f" consent_ref={consent}"
     if not await _say(city, LEDGER, report):
@@ -2025,13 +2779,17 @@ async def _on_reported(city: City, message: Message, chat: list[Message]) -> Non
     token = f"booking_id={booking_id}"
     if _we(chat, city.agent_id, token, to=citizen, word="report"):
         return
-    shared = any(
-        row.sender == city.agent_id and row.recipient == LEDGER
+    filed = next((
+        fields_of(row.text) for row in reversed(chat)
+        if row.sender == city.agent_id and row.recipient == LEDGER
         and first_word(row.text) == "report" and token in row.text.split()
-        and fields_of(row.text).get("consent_ref")
-        for row in chat
-    )
-    if not shared:
+    ), {})
+    number = filed.get("follow_up_prescription_number")
+    english = _lang(chat).startswith("en")
+    if number and not _we(chat, city.agent_id, f"prescription_number={number}", to=citizen, word="prescription"):
+        procedure, priority = _PROTOCOLS["SYM-FOLLOWUP"]
+        await _say(city, citizen, _prescription_text(number, procedure, priority, english=english))
+    if not filed.get("consent_ref"):
         return
     note = (
         "Your specialist visit report has been filed on the Ledger."

@@ -1,7 +1,7 @@
 agent_id: agent:q6s5nm3h5dq5
 team: team:cmdccmdv
 name: booking_centre
-version: 1.0.2
+version: 1.0.3
 cap_versions:
   - "1.0"
 profiles:
