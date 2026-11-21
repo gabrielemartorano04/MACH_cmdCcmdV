@@ -318,7 +318,7 @@ class BookingTests(unittest.IsolatedAsyncioTestCase):
         ))
 
     async def test_cancelled_offer_cannot_be_restored_by_retransmission(self):
-        mailbox = Mailbox(slots=2)
+        mailbox = Mailbox(slots=1)
         await mailbox.start()
         option = await mailbox.confirm_latest()
         original = mailbox.groups()[0]
@@ -661,6 +661,238 @@ class EventAndCacheTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("booking_id=bk-1 ledger_ref=ledger-ref-1", receipts[0].text)
                 self.assertFalse(any("welcome_booking" in row.text for row in relay.rows))
                 self.assertEqual(sum(relay.push_reads.values()), 0)
+
+
+class RegressionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_out_of_order_world_pages_do_not_infinite_loop(self):
+        relay = PushCity()
+        brain = relay.agent(DESK, "booking_centre")
+        case = "need:out-of-order"
+        # Seed page=2 BEFORE page=1 (reproduces the exact 1.0.5 production freeze!).
+        relay.add(LEDGER, DESK, case, "\n".join([
+            "world page=2/2 procedure=VIS-FIS",
+            slot("S2-0", "asst-brera-h1", date="2026-11-24T10:00:00Z").replace(FACILITY, BRERA_HOSPITAL),
+        ]))
+        relay.add(LEDGER, DESK, case, "\n".join([
+            "world page=1/2 procedure=VIS-FIS",
+            slot("S1-0", "asst-brera-h2", date="2026-11-23T11:00:00Z").replace(FACILITY, BRERA_HOSPITAL),
+        ]))
+        req = relay.add(CITIZEN, DESK, case, "need.request prescription_number=RX-LOOP lang=it")
+        await asyncio.wait_for(relay.dispatch(req), timeout=1.5)
+        await asyncio.wait_for(relay.settle(), timeout=1.5)
+        self.assertGreaterEqual(len(brain._offer_groups(relay.rows, DESK, CITIZEN)), 1)
+
+    async def test_p2_unknown_or_unparseable_fails_safe(self):
+        for raw_rules in ("rules status=weird", None):
+            with self.subTest(raw_rules=raw_rules):
+                mailbox = Mailbox(slots=0)
+                mailbox.remote = True
+                mailbox.p2 = False
+                orig_deliver = mailbox.deliver
+
+                async def patched_say(recipient, text, **kwargs):
+                    row = mailbox.add(DESK, recipient, text)
+                    if recipient == LEDGER and text == "rules":
+                        if raw_rules is not None:
+                            mailbox.add(LEDGER, DESK, raw_rules)
+                        return row.msg_id
+                    if recipient == LEDGER:
+                        if text.startswith("prescription "):
+                            reply = f"prescription prescription_number=RX-1 procedure=VIS-FIS priority={mailbox.priority} state=issued"
+                        elif text == "agenda":
+                            reply = "agenda agenda_now=2026-11-23T09:00:00Z"
+                        elif text.startswith("world"):
+                            reply = "world page=1/1"
+                        elif text == "catalogue":
+                            reply = "catalogue"
+                        else:
+                            reply = "ok"
+                        mailbox.add(LEDGER, DESK, reply)
+                    elif recipient == "agent:partner" and text.startswith("need.request "):
+                        rid = mailbox.brain.fields_of(text)["request_id"]
+                        mailbox.add("agent:partner", DESK,
+                                    f"offer offer_id=remote-1 slot_id=R1 doctor_id=doc-r facility=agent:partner "
+                                    f"procedure=VIS-FIS agenda_date=2026-11-23T11:00:00Z doctor_lang=it request_id={rid}")
+                    return row.msg_id
+
+                async def deliver_with_patch(message):
+                    async def history(peer=None, *, need_id=None):
+                        return [r for r in mailbox.rows if peer is None or peer in (r.sender, r.recipient)]
+
+                    async def find(service):
+                        return [SimpleNamespace(agent_id="agent:partner", district=7, address=None)]
+
+                    city = SimpleNamespace(agent_id=DESK, inbound=message, history=history, say=patched_say, find=find)
+                    await mailbox.brain._desk(city, message, await history(need_id=mailbox.need_id), hold_self=False, fixed=None)
+
+                mailbox.deliver = deliver_with_patch
+                await mailbox.start()
+                option = await mailbox.confirm_latest()
+                self.assertEqual(option["facility"], "agent:partner")
+                self.assertFalse(any(r.recipient == "agent:partner" and r.text.startswith("confirm ") for r in mailbox.rows))
+                self.assertTrue(any(r.recipient == CITIZEN and r.text.startswith("consent purpose=cross_asst") for r in mailbox.rows))
+
+    def test_learned_language_refusal_never_overrides_declared_profile(self):
+        brain = load_brain()
+        offer = Message("chat", DESK, "m1", need_id="n1", recipient=CITIZEN, body={
+            "text": f"offer offer_id=of-1 slot_id=S1 doctor_id=asst-brera-h3 facility={BRERA_HOSPITAL} "
+                    "procedure=VIS-FIS agenda_date=2026-11-23T11:00:00Z doctor_lang=it/fa"
+        })
+        cancel = Message("chat", CITIZEN, "m2", need_id="n1", recipient=DESK, body={
+            "text": "cancel offer_id=of-1 reason=lang"
+        })
+        brain._learn_language_refusals([offer, cancel], DESK, CITIZEN, "fa")
+        # Explicit doctor_lang on a partner doctor must also never be poisoned
+        offer2 = Message("chat", DESK, "m3", need_id="n2", recipient=CITIZEN, body={
+            "text": f"offer offer_id=of-2 slot_id=S2 doctor_id=asst-other-h3 facility={PARTNER} "
+                    "procedure=VIS-FIS agenda_date=2026-11-23T11:00:00Z doctor_lang=it/fa"
+        })
+        cancel2 = Message("chat", CITIZEN, "m4", need_id="n2", recipient=DESK, body={
+            "text": "cancel offer_id=of-2 reason=lang"
+        })
+        brain._learn_language_refusals([offer2, cancel2], DESK, CITIZEN, "fa")
+        now = brain._when("2026-11-23T09:00:00Z")
+        found = brain.fitting([
+            slot("S1", "asst-brera-h3", date="2026-11-23T11:00:00Z"),
+            slot("S2", "asst-other-h3", date="2026-11-23T11:00:00Z", extra="doctor_lang=it/fa"),
+        ], now=now, priority="B", lang="fa")
+        self.assertEqual([item["slot_id"] for item in found], ["S1", "S2"])
+
+    def test_near_lead_slot_kept_when_only_option_and_ranked_after_comfortable(self):
+        brain = load_brain()
+        now = brain._when("2026-11-23T09:00:00Z")
+        only = brain.fitting([slot("NEAR", date="2026-11-23T09:20:00Z", extra="doctor_lang=it")], now=now, priority="B", lang="it")
+        self.assertEqual([item["slot_id"] for item in only], ["NEAR"])
+        ranked = brain.fitting([
+            slot("NEAR", date="2026-11-23T09:20:00Z", extra="doctor_lang=it"),
+            slot("COMFY", date="2026-11-23T11:00:00Z", extra="doctor_lang=it"),
+        ], now=now, priority="B", lang="it")
+        self.assertEqual([item["slot_id"] for item in ranked], ["COMFY", "NEAR"])
+
+    async def test_citizen_cancel_facility_cancel_preserves_free_slots_and_blocks_stale_receipt(self):
+        # 1. Facility cancel of S1 when only {S1, S2} exist preserves S2 and blocks stale S1 receipt
+        mailbox = Mailbox(slots=2)
+        await mailbox.start()
+        first = await mailbox.confirm_latest()
+        await mailbox.cancel(first)
+        self.assertEqual(len(mailbox.groups()), 2)
+        self.assertEqual([o["slot_id"] for o in mailbox.options()[-1]], ["S2"])
+        stale_receipt = mailbox.add(
+            FACILITY, DESK,
+            f"booking.receipt booking_id=STALE ledger_ref=LR-STALE offer_id={first['offer_id']} slot_id={first['slot_id']}",
+        )
+        await mailbox.deliver(stale_receipt)
+        self.assertFalse(any(r.recipient == CITIZEN and "booking_id=STALE" in r.text for r in mailbox.rows))
+        # Confirming S2 from Group 2 succeeds
+        second = await mailbox.confirm_latest()
+        self.assertEqual(second["slot_id"], "S2")
+
+        # 2. Citizen cancel without extra prose gets a replacement group
+        mailbox2 = Mailbox(slots=4)
+        await mailbox2.start()
+        g1_offer = mailbox2.options()[0][0]
+        await mailbox2.citizen(f"cancel offer_id={g1_offer['offer_id']} reason=time")
+        self.assertEqual(len(mailbox2.groups()), 2)
+
+    async def test_free_text_prescription_and_expired_recheck(self):
+        relay = PushCity()
+        brain = relay.agent(DESK, "booking_centre")
+        case = "need:freetext-rx"
+        msg = relay.add(CITIZEN, DESK, case, "Buongiorno, la ricetta è prescription_number-ABCD1234 per la visita.")
+        await relay.dispatch(msg)
+        await relay.settle()
+        groups = brain._offer_groups(relay.rows, DESK, CITIZEN)
+        self.assertEqual(len(groups), 1)
+        first = brain._offer_options(groups[0].text)[0]
+        confirm = relay.add(CITIZEN, DESK, case, f"confirm offer_id={first['offer_id']} consent_ref=C1")
+        await relay.dispatch(confirm)
+        await relay.settle()
+        # Expire the prescription on Ledger before facility cancel triggers replacement
+        orig_answer = relay.answer
+
+        async def expired_answer(request):
+            if brain.first_word(request.text) == "prescription":
+                row = relay.add(LEDGER, request.sender, request.need_id,
+                                "prescription prescription_number=prescription_number-ABCD1234 procedure=VIS-FIS priority=B state=expired")
+                await relay.dispatch(row)
+                return
+            await orig_answer(request)
+
+        relay.answer = expired_answer
+        cancel = relay.add(BRERA_HOSPITAL, DESK, case, f"cancel offer_id={first['offer_id']} reason=prescription_expired")
+        await relay.dispatch(cancel)
+        await relay.settle()
+        self.assertTrue(any(
+            r.recipient == CITIZEN and "purpose=prescription_renewal" in r.text
+            for r in relay.rows
+        ))
+
+    async def test_checkin_includes_ledger_ref_and_specialist_report_refusal_not_hijacked(self):
+        relay = PushCity()
+        spec_id = "agent:fjmvabg58gh0"
+        spec = relay.agent(spec_id, "specialist_care")
+        case = "need:spec-checkin"
+        relay.add(LEDGER, spec_id, case, "committed hold_id=bk-9 booking_id=bk-9 ledger_ref=lr-999")
+
+        orig_answer = relay.answer
+
+        async def spec_answer(request):
+            act = spec.first_word(request.text)
+            if act == "checkin":
+                row = relay.add(LEDGER, request.sender, request.need_id, "checked_in booking_id=bk-9 ledger_ref=lr-999")
+                await relay.dispatch(row)
+                return
+            if act == "report":
+                row = relay.add(LEDGER, request.sender, request.need_id, "reported booking_id=bk-9")
+                await relay.dispatch(row)
+                return
+            await orig_answer(request)
+
+        relay.answer = spec_answer
+        chk = relay.add(CITIZEN, spec_id, case, "checkin booking_id=bk-9 ledger_ref=lr-999 Sono arrivato.")
+        await relay.dispatch(chk)
+        await relay.settle()
+        chk_replies = [r for r in relay.rows if r.sender == spec_id and r.recipient == CITIZEN and r.text.startswith("checkin ")]
+        self.assertEqual(len(chk_replies), 1)
+        self.assertIn("ledger_ref=lr-999", chk_replies[0].text)
+        # Citizen declines report sharing in plain Italian text -> must file report (not resend booking.receipt!)
+        decline = relay.add(CITIZEN, spec_id, case, "No, preferisco non condividere il referto.")
+        await relay.dispatch(decline)
+        await relay.settle()
+        self.assertEqual(relay.writes[(LEDGER, "report")], 1)
+        self.assertFalse(any(r.sender == spec_id and r.recipient == CITIZEN and r.text.startswith("booking.receipt ") for r in relay.rows))
+
+    async def test_gp_dyspnea_consecutive_ambiguous_and_booking_no_false_red_flag(self):
+        relay = PushCity()
+        relay.agent("agent:gp", "gp")
+        # 1. Dyspnea escalates immediately
+        msg = relay.add(CITIZEN, "agent:gp", "need:dyspnea", "Faccio fatica a respirare e sto male")
+        await relay.dispatch(msg)
+        self.assertTrue(any(r.recipient == CITIZEN and r.text.startswith("escalate.emergency ") for r in relay.rows if r.need_id == "need:dyspnea"))
+        # 2. Two consecutive ambiguous turns both get answers
+        a1 = relay.add(CITIZEN, "agent:gp", "need:ambig", "Sto un po' così.")
+        await relay.dispatch(a1)
+        a2 = relay.add(CITIZEN, "agent:gp", "need:ambig", "Non saprei spiegare meglio.")
+        await relay.dispatch(a2)
+        gp_replies = [r for r in relay.rows if r.need_id == "need:ambig" and r.sender == "agent:gp" and r.recipient == CITIZEN]
+        self.assertEqual(len(gp_replies), 2)
+        # 3. Booking centre does NOT false-escalate red-flag words on a citizen with a prescription
+        relay.agent(DESK, "booking_centre")
+        bk = relay.add(CITIZEN, DESK, "need:no-false-rf", "need.request prescription_number=RX-1 Ho avuto un dolore al petto ma ho già la ricetta.")
+        await relay.dispatch(bk)
+        await relay.settle()
+        self.assertFalse(any(r.need_id == "need:no-false-rf" and r.text.startswith("escalate.emergency ") for r in relay.rows))
+
+    def test_reply_language_follows_citizen_prose_not_rare_doctor_lang(self):
+        brain = load_brain()
+        en_tr = [Message("chat", CITIZEN, "1", need_id="n", recipient=DESK, body={
+            "text": "need.request prescription_number=RX-1 lang=tr Hello, I need an appointment with a Turkish doctor please."
+        })]
+        self.assertTrue(brain._reply_english(en_tr))
+        it_en = [Message("chat", CITIZEN, "2", need_id="n", recipient=DESK, body={
+            "text": "need.request prescription_number=RX-1 Buongiorno, vorrei un medico che parla inglese per favore."
+        })]
+        self.assertFalse(brain._reply_english(it_en))
 
 
 if __name__ == "__main__":
