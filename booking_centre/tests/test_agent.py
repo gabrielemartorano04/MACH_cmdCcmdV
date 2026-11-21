@@ -10,7 +10,7 @@ from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
 
-from city_sdk.city import LEDGER, CapError, Message
+from city_sdk.city import LEDGER, CapError, City, Message
 
 BRAIN = Path(__file__).resolve().parents[1] / "agent" / "agent.py"
 DESK = "agent:booking"
@@ -197,6 +197,7 @@ class Mailbox:
         self.pause_prescription = False
         self.pause_world = False
         self.facility_unavailable = False
+        self.slot_languages = {}
         self.restart()
 
     def restart(self):
@@ -247,7 +248,8 @@ class Mailbox:
                 reply = "\n".join(
                     ["world page=1/1"]
                     + [
-                        slot(f"S{i}", date=self.slot_date, extra="doctor_lang=it doctor_gender=f")
+                        slot(f"S{i}", date=self.slot_date,
+                             extra=f"doctor_lang={self.slot_languages.get(i, 'it')} doctor_gender=f")
                         for i in range(1, self.slots + 1)
                     ]
                 )
@@ -287,6 +289,49 @@ class Mailbox:
 
 
 class BookingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_italian_followup_does_not_change_english_doctor_constraint(self):
+        mailbox = Mailbox(slots=8)
+        mailbox.slot_languages = {1: "it/en", 2: "it/en", 5: "it/en", 6: "it/en", 8: "it/fr"}
+        await mailbox.citizen("need.request prescription_number=RX-1 lang=it I need a doctor who speaks English.")
+        first = mailbox.options()[0][0]
+        self.assertTrue(all("en" in option["doctor_lang"].split("/") for option in mailbox.options()[0]))
+        await mailbox.citizen(
+            f"Buongiorno, vorrei un altro orario. cancel reason=time offer_id={first['offer_id']} lang=it"
+        )
+        self.assertEqual(len(mailbox.groups()), 2)
+        self.assertTrue(all("en" in option["doctor_lang"].split("/") for option in mailbox.options()[-1]))
+        self.assertIn("Scelga l’orario", mailbox.groups()[-1].text)
+
+        second = mailbox.options()[-1][0]
+        await mailbox.citizen(
+            f"Mi serve un medico che parli francese. cancel reason=lang offer_id={second['offer_id']} lang=it"
+        )
+        self.assertEqual(len(mailbox.groups()), 3)
+        self.assertEqual([item["slot_id"] for item in mailbox.options()[-1]], ["S8"])
+
+    async def test_my_language_requires_clarification_when_only_chat_locale_is_known(self):
+        mailbox = Mailbox(slots=4)
+        mailbox.slot_languages = {2: "it/en", 4: "it/en"}
+        await mailbox.citizen("need.request prescription_number=RX-1 lang=it Mi serve un medico che parli la mia lingua.")
+        self.assertEqual(mailbox.groups(), [])
+        question = next(row for row in mailbox.rows if row.sender == DESK and row.text.startswith("data.request "))
+        self.assertIn("purpose=doctor_language fields=doctor_lang", question.text)
+        await mailbox.citizen("Inglese, grazie.")
+        self.assertEqual(len(mailbox.groups()), 1)
+        self.assertTrue(all("en" in option["doctor_lang"].split("/") for option in mailbox.options()[-1]))
+
+    async def test_one_request_for_blocking_data_invites_optional_preferences(self):
+        mailbox = Mailbox(slots=2)
+        await mailbox.citizen("Vorrei prenotare una visita.")
+        questions = [row for row in mailbox.rows if row.sender == DESK and row.text.startswith("data.request ")]
+        self.assertEqual(len(questions), 1)
+        self.assertIn("fields=prescription_number", questions[0].text.split())
+        self.assertIn("Sono facoltativi", questions[0].text)
+
+        await mailbox.citizen("data.response prescription_number=RX-1 days=mon lang=it gender=f")
+        self.assertEqual(len(mailbox.groups()), 1)
+        self.assertEqual(sum(row.sender == DESK and row.text.startswith("data.request ") for row in mailbox.rows), 1)
+
     async def test_confirmation_after_slot_passed_refreshes_and_reoffers(self):
         mailbox = Mailbox(slots=2)
         await mailbox.start()
@@ -525,7 +570,7 @@ class PushCity:
     async def dispatch(self, message):
         agent = message.recipient
 
-        async def history(peer=None, *, need_id=None):
+        async def history(*, peer, need_id):
             self.history_reads[(agent, message.msg_id)] += 1
             return [
                 row for row in self.rows if agent in (row.sender, row.recipient)
@@ -533,8 +578,9 @@ class PushCity:
                 and (peer is None or peer in (row.sender, row.recipient))
             ]
 
-        async def say(recipient, text, **kwargs):
-            row = self.add(agent, recipient, message.need_id, text)
+        async def post(*, to, body, need_id, **kwargs):
+            recipient, text = to, body["text"]
+            row = self.add(agent, recipient, need_id, text)
             self.writes[(recipient, text.split()[0])] += 1
             if recipient == LEDGER:
                 self.pending.add(asyncio.create_task(self.answer(row)))
@@ -550,7 +596,11 @@ class PushCity:
             self.llm_calls.append(messages)
             return {"content": self.llm_reply}
 
-        city = SimpleNamespace(agent_id=agent, inbound=message, history=history, say=say, find=find, llm=llm)
+        city = City(
+            index=SimpleNamespace(search=find), messages=SimpleNamespace(post=post),
+            history=SimpleNamespace(history=history), agent_id=agent, inbound=message,
+        )
+        city.llm = llm
         need = SimpleNamespace(summary="", is_emergency=False)
         await self.agents[agent].main(need, city)
 
@@ -619,6 +669,184 @@ async def concurrent_bookings(path=BRAIN):
 
 
 class EventAndCacheTests(unittest.IsolatedAsyncioTestCase):
+    async def test_four_individual_refusals_and_late_schedule_produce_one_safe_replacement(self):
+        relay = PushCity()
+        brain = relay.agent(DESK, "booking_centre")
+        brain._BOOKING_PUSH_WAIT = 0.04
+        original_answer = relay.answer
+        replacing = False
+        delayed = []
+
+        async def answer(request):
+            if request.text == "agenda":
+                current = "13:00" if replacing else "09:00"
+                text = f"agenda agenda_now=2026-11-23T{current}:00Z"
+            elif request.text.startswith("world procedure="):
+                lines = [
+                    slot(f"R{i}", "asst-brera-h1", "2026-11-23T12:00:00Z") for i in range(4)
+                ]
+                if replacing:
+                    delayed.append(request)
+                    return
+                text = "\n".join(["world page=1/1 procedure=VIS-FIS", *lines])
+            else:
+                await original_answer(request)
+                return
+            await relay.dispatch(relay.add(LEDGER, DESK, request.need_id, text))
+
+        relay.answer = answer
+        case = "need:four-refusals"
+        initial = relay.add(CITIZEN, DESK, case, "need.request prescription_number=RX-1 lang=it")
+        await relay.dispatch(initial)
+        await relay.settle()
+        first = brain._offer_groups(relay.rows, DESK, CITIZEN)[0]
+        options = brain._offer_options(first.text)
+        self.assertEqual(len(options), 4)
+        replacing = True
+
+        for item in options:
+            cancellation = relay.add(CITIZEN, DESK, case, f"cancel offer_id={item['offer_id']} reason=time")
+            await relay.dispatch(cancellation)
+            await relay.settle()
+            self.assertEqual(len(brain._offer_groups(relay.rows, DESK, CITIZEN)), 1)
+        self.assertEqual(len(delayed), 1)
+
+        late = relay.add(LEDGER, DESK, case, "\n".join([
+            "world page=1/1 procedure=VIS-FIS",
+            *(slot(item["slot_id"], "asst-brera-h1", "2026-11-24T12:00:00Z") for item in options),
+            slot("PAST", "asst-brera-h1", "2026-11-23T12:00:00Z"),
+            slot("NEAR", "asst-brera-h1", "2026-11-23T13:20:00Z"),
+            slot("EXPIRED", "asst-brera-h1", "2026-11-24T12:00:00Z", "expiry=2026-11-23T12:00:00Z"),
+            slot("AFTER-DEADLINE", "asst-brera-h1", "2026-11-25T12:00:00Z"),
+            slot("AVAILABLE", "asst-brera-h1", "2026-11-24T12:00:00Z"),
+        ]))
+        await asyncio.gather(relay.dispatch(late), relay.dispatch(late))
+        await relay.settle()
+        groups = [row for row in relay.rows if row.sender == DESK and row.text.startswith("offer ")]
+        self.assertEqual(len(groups), 2)
+        self.assertEqual([item["slot_id"] for item in brain._offer_options(groups[-1].text)], ["AVAILABLE"])
+        self.assertEqual(brain.fields_of(groups[-1].text)["booking_deadline"], brain.fields_of(first.text)["booking_deadline"])
+
+    async def test_shared_late_push_reopens_all_waiting_cases_once(self):
+        for restart in (False, True):
+            with self.subTest(restart=restart):
+                await self._late_shared_push(restart)
+
+    async def _late_shared_push(self, restart):
+        relay = PushCity()
+        brain = relay.agent(DESK, "booking_centre")
+        brain._BOOKING_PUSH_WAIT = 0.04
+        held = []
+        answer = relay.answer
+
+        async def delay_shared(query):
+            if query.text == "agenda" or query.text.startswith("world procedure=VIS-FIS page=1"):
+                held.append(query)
+            else:
+                await answer(query)
+
+        relay.answer = delay_shared
+        initial = [
+            relay.add(CITIZEN, DESK, f"need:late-{i}", f"need.request prescription_number=RX-{i} lang=it")
+            for i in range(20)
+        ]
+        await asyncio.gather(*(relay.dispatch(row) for row in initial))
+        await relay.settle()
+        self.assertEqual(len(held), 2)
+        self.assertFalse(any(row.text.startswith("offer ") for row in relay.rows))
+        self.assertEqual(sum(relay.history_reads.values()), 20)
+        if restart:
+            brain = relay.agent(DESK, "booking_centre")
+            brain._BOOKING_PUSH_WAIT = 0.04
+
+        # World arrives before agenda. Repeated deliveries use the same envelope.
+        for query in sorted(held, key=lambda row: row.text == "agenda"):
+            await answer(query)
+            pushed = next(row for row in reversed(relay.rows) if row.sender == LEDGER and (
+                row.text.startswith("agenda ") if query.text == "agenda" else row.text.startswith("world page=1/")
+            ))
+            await asyncio.gather(relay.dispatch(pushed), relay.dispatch(pushed))
+        await relay.settle()
+        offers = [row for row in relay.rows if row.sender == DESK and row.text.startswith("offer ")]
+        self.assertEqual(Counter(row.need_id for row in offers), {row.need_id: 1 for row in initial})
+        self.assertEqual(len(held), 2, "the shared queries should not be sent again")
+        self.assertLessEqual(sum(relay.history_reads.values()), 41)
+
+    async def _book_at_campaign_date(self, date, *, priority="B", preferences="", slot_date=None, echo_day=True):
+        relay = PushCity()
+        brain = relay.agent(DESK, "booking_centre")
+        relay.ledger_latency = 0
+        answer = relay.answer
+        wanted = slot_date or date
+        dates = []
+
+        async def campaign(request):
+            data = brain.fields_of(request.text)
+            if request.text == "agenda":
+                reply = f"agenda agenda_now={date}T09:00:00Z"
+            elif request.text.startswith("prescription "):
+                reply = (
+                    f"prescription prescription_number={data['prescription_number']} procedure=VIS-FIS "
+                    f"priority={priority} state=issued"
+                )
+            elif request.text.startswith("world procedure="):
+                day = data.get("day")
+                page = data["page"]
+                if day:
+                    dates.append(day)
+                    reply = f"world page={page}/1 procedure=VIS-FIS"
+                    if echo_day:
+                        reply += f" day={day}"
+                    if day == wanted:
+                        reply += "\n" + slot("day-match", "asst-brera-h1", f"{wanted}T12:00:00Z")
+                else:
+                    reply = f"world page={page}/50 procedure=VIS-FIS"
+                    if page == "9":
+                        reply += "\n" + slot("day-match", "asst-brera-h1", f"{wanted}T12:00:00Z")
+            else:
+                await answer(request)
+                return
+            row = relay.add(LEDGER, DESK, request.need_id, reply)
+            await relay.dispatch(row)
+
+        relay.answer = campaign
+        request = relay.add(
+            CITIZEN, DESK, f"need:date-{date}", f"need.request prescription_number=RX-1 lang=it {preferences}",
+        )
+        await relay.dispatch(request)
+        await relay.settle()
+        return brain, relay.rows, dates
+
+    async def test_compatible_slot_beyond_eighth_page_across_campaign(self):
+        monday = datetime(2026, 11, 23, tzinfo=timezone.utc).date()
+        for index in range(50):
+            date = (monday + timedelta(days=index // 5 * 7 + index % 5)).isoformat()
+            with self.subTest(day=index + 1, date=date):
+                brain, rows, dates = await self._book_at_campaign_date(date, echo_day=index % 2 == 0)
+                groups = brain._offer_groups(rows, DESK, CITIZEN)
+                self.assertEqual(len(groups), 1)
+                self.assertEqual(brain._offer_options(groups[0].text)[0]["agenda_date"], f"{date}T12:00:00Z")
+                self.assertIn(date, dates)
+                self.assertFalse(any(
+                    row.text == "world procedure=VIS-FIS page=9" and row.recipient == LEDGER for row in rows
+                ))
+
+    async def test_friday_window_skips_weekend_and_falls_back_from_empty_preferred_day(self):
+        brain, rows, dates = await self._book_at_campaign_date(
+            "2026-11-27", priority="D", preferences="days=tue", slot_date="2026-11-30",
+        )
+        self.assertEqual(set(dates), {"2026-11-27", "2026-11-30", "2026-12-01", "2026-12-02"})
+        group = brain._offer_groups(rows, DESK, CITIZEN)[0]
+        self.assertNotIn("relaxed=true", group.text)
+        self.assertEqual(brain._offer_options(group.text)[0]["agenda_date"], "2026-11-30T12:00:00Z")
+
+    async def test_friday_short_priority_keeps_monday_as_informational_option(self):
+        brain, rows, dates = await self._book_at_campaign_date("2026-11-27", slot_date="2026-11-30")
+        self.assertEqual(dates, ["2026-11-27", "2026-11-30"])
+        group = brain._offer_groups(rows, DESK, CITIZEN)[0]
+        self.assertIn("relaxed=true bookable=false", group.text)
+        self.assertEqual(brain._offer_options(group.text)[0]["agenda_date"], "2026-11-30T12:00:00Z")
+
     async def test_twenty_concurrent_bookings_share_queries_and_wake_on_push(self):
         relay, elapsed, offers = await concurrent_bookings()
         self.assertLess(elapsed, 1)
@@ -1018,10 +1246,13 @@ class LevelSixTests(unittest.IsolatedAsyncioTestCase):
         latest = mailbox.brain.fields_of(mailbox.groups()[-1].text.splitlines()[0])
         self.assertEqual(latest["booking_deadline"], original["booking_deadline"])
         self.assertEqual(latest["relaxed"], "true")
+        self.assertEqual(latest["bookable"], "false")
         await mailbox.confirm_latest()
         forwarded = [row for row in mailbox.rows if row.recipient == FACILITY and row.text.startswith("confirm ")]
         self.assertEqual(len(forwarded), 1)
-        self.assertTrue(any("reason=deadline" in row.text for row in mailbox.rows if row.recipient == CITIZEN))
+        response = [row for row in mailbox.rows if row.sender == DESK and row.recipient == CITIZEN][-1]
+        self.assertIn("proposta era indicativa", response.text)
+        self.assertNotIn("reason=deadline", response.text)
 
     async def test_rebooking_does_not_use_stale_prescription_after_timeout(self):
         mailbox = Mailbox(slots=4)

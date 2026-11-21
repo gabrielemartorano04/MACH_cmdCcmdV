@@ -37,8 +37,8 @@ _PAGE_BATCH = 3
 _OFFER_LIMIT = 5
 MAX_OFFER_ROUNDS = 3
 _PREFERRED_LEAD = timedelta(minutes=45)
-# Agenda runs 60x: a confirm plus a partner round trip can take 1-2 agenda hours (reason=past).
-_MIN_LEAD = timedelta(hours=1)
+# Agenda runs 60x: with relay deliveries at 3-5 min, offer -> confirm -> hold takes 15-25 agenda hours (reason=past).
+_MIN_LEAD = timedelta(hours=24)
 _MIN_LEAD_URGENT = timedelta(minutes=30)
 _FACILITY_SERVICES = {
     "VIS-FIS": "hospital.physiatry",
