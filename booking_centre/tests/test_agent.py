@@ -180,6 +180,8 @@ class Mailbox:
         self.remote = False
         self.p2 = False
         self.slot_date = "2026-11-23T11:00:00Z"
+        self.agenda_now = "2026-11-23T09:00:00Z"
+        self.pause_prescription = False
         self.pause_world = False
         self.restart()
 
@@ -216,9 +218,11 @@ class Mailbox:
                 return
             act = self.brain.first_word(text)
             if act == "prescription":
+                if self.pause_prescription:
+                    return
                 reply = f"prescription prescription_number=RX-1 procedure=VIS-FIS priority={self.priority} state=issued"
             elif act == "agenda":
-                reply = "agenda agenda_now=2026-11-23T09:00:00Z"
+                reply = f"agenda agenda_now={self.agenda_now}"
             elif act == "rules":
                 reply = "rules active_rules=P2" if self.p2 else "rules active_rules=none"
             elif act == "world":
@@ -893,6 +897,182 @@ class RegressionTests(unittest.IsolatedAsyncioTestCase):
             "text": "need.request prescription_number=RX-1 Buongiorno, vorrei un medico che parla inglese per favore."
         })]
         self.assertFalse(brain._reply_english(it_en))
+
+
+class LevelSixTests(unittest.IsolatedAsyncioTestCase):
+    async def test_emergency_is_sent_without_loading_history(self):
+        brain = load_brain()
+        brain.role_of = lambda: "gp"
+        message = Message(
+            "chat", CITIZEN, "emergency", need_id="urgent-6", recipient="agent:gp",
+            body={"text": "Buongiorno dottore, scusi il disturbo. Da stamattina ho un forte dolore al petto."},
+        )
+        sent = []
+
+        async def history(**kwargs):
+            self.fail("Emergency handling should not wait for the inbox")
+
+        async def say(recipient, text):
+            sent.append((recipient, text))
+            await asyncio.sleep(0)
+
+        city = SimpleNamespace(agent_id="agent:gp", inbound=message, history=history, say=say)
+        need = SimpleNamespace(summary="", is_emergency=False)
+        await asyncio.gather(brain.main(need, city), brain.main(need, city))
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0][0], CITIZEN)
+        self.assertTrue(sent[0][1].startswith("escalate.emergency"))
+
+    async def test_fourth_batch_after_facility_refuses_three_slots(self):
+        mailbox = Mailbox(slots=8)
+        await mailbox.start()
+        refused = set()
+        for _ in range(3):
+            option = await mailbox.confirm_latest()
+            refused.add(option["slot_id"])
+            await mailbox.cancel(option)
+        self.assertEqual(len(mailbox.groups()), 4)
+        self.assertTrue(refused.isdisjoint({row["slot_id"] for row in mailbox.options()[-1]}))
+
+    async def test_rebooking_keeps_original_priority_deadline_after_restart(self):
+        mailbox = Mailbox(slots=2)
+        await mailbox.start()
+        first = await mailbox.confirm_latest()
+        original = mailbox.brain.fields_of(mailbox.groups()[0].text.splitlines()[0])
+        mailbox.restart()
+        mailbox.agenda_now = "2026-11-24T09:00:00Z"
+        mailbox.slot_date = "2026-11-25T13:00:00Z"
+        await mailbox.cancel(first)
+        latest = mailbox.brain.fields_of(mailbox.groups()[-1].text.splitlines()[0])
+        self.assertEqual(latest["booking_deadline"], original["booking_deadline"])
+        self.assertEqual(latest["relaxed"], "true")
+        await mailbox.confirm_latest()
+        forwarded = [row for row in mailbox.rows if row.recipient == FACILITY and row.text.startswith("confirm ")]
+        self.assertEqual(len(forwarded), 1)
+        self.assertTrue(any("reason=deadline" in row.text for row in mailbox.rows if row.recipient == CITIZEN))
+
+    async def test_rebooking_does_not_use_stale_prescription_after_timeout(self):
+        mailbox = Mailbox(slots=4)
+        await mailbox.start()
+        first = await mailbox.confirm_latest()
+        mailbox.pause_prescription = True
+        await mailbox.cancel(first)
+        self.assertEqual(len(mailbox.groups()), 1)
+        self.assertTrue(any("Non ho ricevuto la verifica" in row.text for row in mailbox.rows))
+        late = mailbox.add(LEDGER, DESK, "prescription prescription_number=RX-1 procedure=VIS-FIS priority=B state=issued")
+        await mailbox.deliver(late)
+        self.assertEqual(len(mailbox.groups()), 2)
+        requests = [row for row in mailbox.rows if row.recipient == LEDGER and row.text.startswith("prescription ")]
+        self.assertEqual(len(requests), 2)
+
+    async def test_next_world_pages_start_together(self):
+        brain = load_brain()
+        started = set()
+        gate = asyncio.Event()
+
+        async def page(city, message, chat, procedure, number, *, refresh):
+            started.add(number)
+            if len(started) == 3:
+                gate.set()
+            await gate.wait()
+            return SimpleNamespace(page=number)
+
+        brain._availability_page = page
+        tried = {1}
+        replies = await asyncio.wait_for(
+            brain._next_slot_pages(None, None, [], "VIS-FIS", tried, 8), timeout=0.5,
+        )
+        self.assertEqual(started, {2, 3, 4})
+        self.assertEqual(tried, {1, 2, 3, 4})
+        self.assertEqual([row.page for row in replies], [2, 3, 4])
+
+    async def test_verified_partner_offer_does_not_wait_for_silent_peer(self):
+        relay = PushCity()
+        relay.auto_deliver_peers = True
+        relay.lang = "ka"
+        desk = relay.agent(DESK, "booking_centre")
+        relay.agent(PARTNER, "hospital")
+        relay.discoverable = [SimpleNamespace(agent_id=peer, district=7, address=None)
+                              for peer in (PARTNER, "agent:silent")]
+        desk._PARTNER_SEARCH_SECONDS = 1.5
+        request = relay.add(
+            CITIZEN, DESK, "need:parallel-partner",
+            "need.request prescription_number=RX-1 lang=ka wheelchair=true",
+        )
+        # Both peers are eligible for search. The working one confirms accessibility.
+        original_answer = relay.answer
+
+        async def accessible_answer(row):
+            if row.sender == PARTNER and row.text.startswith("world procedure="):
+                await asyncio.sleep(relay.ledger_latency)
+                index = desk.fields_of(row.text)["page"]
+                line = slot(f"partner-{index}", "remote-doctor",
+                            extra="doctor_lang=it/ka wheelchair=true").replace(FACILITY, PARTNER)
+                reply = relay.add(LEDGER, PARTNER, row.need_id, f"world page={index}/2 procedure=VIS-FIS\n{line}")
+                await relay.dispatch(reply)
+                return
+            await original_answer(row)
+
+        relay.answer = accessible_answer
+        await asyncio.wait_for(relay.dispatch(request), timeout=0.8)
+        await relay.settle()
+        groups = desk._offer_groups(relay.rows, DESK, CITIZEN)
+        self.assertEqual(desk._offer_options(groups[0].text)[0]["facility"], PARTNER)
+        self.assertEqual({row.recipient for row in relay.rows
+                          if row.sender == DESK and row.text.startswith("need.request ")},
+                         {PARTNER, "agent:silent"})
+
+    async def test_second_confirmation_cannot_send_another_booking_while_first_is_pending(self):
+        mailbox = Mailbox(slots=2)
+        await mailbox.start()
+        await mailbox.confirm_latest()
+        other = mailbox.options()[-1][1]
+        await mailbox.citizen(f"confirm offer_id={other['offer_id']} consent_ref=C2")
+        sent = [row for row in mailbox.rows if row.recipient == FACILITY and row.text.startswith("confirm ")]
+        self.assertEqual(len(sent), 1)
+
+
+    async def test_late_commit_refusal_is_linked_to_its_hold(self):
+        brain = load_brain()
+        relay = PushCity()
+        case = "need:late-commit"
+        for suffix in ("old", "fresh"):
+            relay.add(DESK, FACILITY, case,
+                      f"confirm offer_id=O-{suffix} slot_id=S-{suffix} citizen={CITIZEN} consent_ref=C1")
+            relay.add(FACILITY, LEDGER, case,
+                      f"hold slot_id=S-{suffix} offer_id=O-{suffix} citizen={CITIZEN} consent_ref=C1")
+            relay.add(LEDGER, FACILITY, case, f"held slot_id=S-{suffix} hold_id=H-{suffix}")
+        message = relay.add(LEDGER, FACILITY, case, "refused op=commit code=HOLD_EXPIRED hold_id=H-old")
+        sent = []
+
+        async def say(recipient, text):
+            sent.append((recipient, text))
+
+        city = SimpleNamespace(agent_id=FACILITY, inbound=message, say=say)
+        await brain._on_refused(city, message, relay.rows, hold_self=False)
+        self.assertEqual(sent, [(DESK, "cancel reason=no_availability offer_id=O-old")])
+
+    async def test_late_repeat_gets_fresh_slot_and_same_envelope_is_deduplicated(self):
+        mailbox = Mailbox(slots=3)
+        text = "need.request prescription_number=RX-1 lang=it"
+        old = Message("chat", CITIZEN, "original", need_id=mailbox.need_id, recipient=DESK,
+                      sent_at="2026-11-21T01:00:00Z", body={"text": text})
+        mailbox.rows.append(old)
+        await mailbox.deliver(old)
+        group = mailbox.groups()[0]
+        mailbox.rows[mailbox.rows.index(group)] = Message(
+            group.type, group.sender, group.msg_id, need_id=group.need_id, recipient=group.recipient,
+            sent_at="2026-11-21T01:00:01Z", body=group.body,
+        )
+        mailbox.agenda_now = "2026-11-23T18:00:00Z"
+        mailbox.slot_date = "2026-11-24T11:00:00Z"
+        again = Message("chat", CITIZEN, "retransmission", need_id=mailbox.need_id, recipient=DESK,
+                        sent_at="2026-11-21T01:16:00Z", body={"text": text})
+        mailbox.rows.append(again)
+        await mailbox.deliver(again)
+        await mailbox.deliver(again)
+        self.assertEqual(len(mailbox.groups()), 2)
+        self.assertTrue(all(option["agenda_date"] == mailbox.slot_date for option in mailbox.options()[-1]))
 
 
 if __name__ == "__main__":
