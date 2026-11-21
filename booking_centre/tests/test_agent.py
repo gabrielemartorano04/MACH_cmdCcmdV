@@ -3,12 +3,14 @@ import asyncio
 import importlib.util
 import time
 from collections import Counter
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 import unittest
 from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
 
-from city_sdk.city import LEDGER, Message
+from city_sdk.city import LEDGER, CapError, Message
 
 BRAIN = Path(__file__).resolve().parents[1] / "agent" / "agent.py"
 DESK = "agent:booking"
@@ -171,6 +173,17 @@ class MatchingTests(unittest.TestCase):
         self.assertEqual(ids("U"), {"fri", "reserved"})
 
 
+    def test_agenda_sample_ages_at_city_speed_and_skips_weekend(self):
+        sample = Message(
+            "chat", LEDGER, "agenda-old",
+            body={"text": "agenda agenda_now=2026-11-20T22:00:00Z"},
+            sent_at=(datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat(),
+        )
+        now = self.brain._agenda_now([sample])
+        now = self.brain._agenda_local(now)
+        self.assertEqual((now.weekday(), now.hour), (0, 1))
+
+
 class Mailbox:
     def __init__(self, priority="B", slots=8):
         self.need_id = f"need:{next(SEQUENCE)}"
@@ -183,6 +196,7 @@ class Mailbox:
         self.agenda_now = "2026-11-23T09:00:00Z"
         self.pause_prescription = False
         self.pause_world = False
+        self.facility_unavailable = False
         self.restart()
 
     def restart(self):
@@ -208,6 +222,8 @@ class Mailbox:
             ]
 
         async def say(recipient, text):
+            if recipient == FACILITY and self.facility_unavailable:
+                raise CapError("TARGET_NOT_VISIBLE", "facility down")
             self.add(DESK, recipient, text)
             if recipient == "agent:partner" and self.brain.first_word(text) == "need.request":
                 req = self.brain.fields_of(text)["request_id"]
@@ -271,6 +287,50 @@ class Mailbox:
 
 
 class BookingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_confirmation_after_slot_passed_refreshes_and_reoffers(self):
+        mailbox = Mailbox(slots=2)
+        await mailbox.start()
+        agenda_index = next(i for i, row in enumerate(mailbox.rows) if row.text.startswith("agenda agenda_now="))
+        sampled_at = datetime.now(timezone.utc) - timedelta(minutes=3)
+        mailbox.rows[agenda_index] = replace(mailbox.rows[agenda_index], sent_at=sampled_at.isoformat())
+        mailbox.agenda_now = "2026-11-23T12:00:00Z"
+        mailbox.slot_date = "2026-11-23T14:00:00Z"
+
+        await mailbox.confirm_latest()
+
+        self.assertFalse(any(row.recipient == FACILITY and row.text.startswith("confirm ") for row in mailbox.rows))
+        self.assertTrue(any("reason=past" in row.text for row in mailbox.rows if row.recipient == CITIZEN))
+        self.assertEqual(len(mailbox.groups()), 2)
+        self.assertEqual(mailbox.options()[-1][0]["agenda_date"], mailbox.slot_date)
+
+    async def test_unreachable_facility_replaced_by_partner(self):
+        mailbox = Mailbox()
+        await mailbox.start()
+        mailbox.facility_unavailable = True
+        mailbox.remote = True
+
+        await mailbox.confirm_latest()
+
+        self.assertEqual(len(mailbox.groups()), 2)
+        self.assertEqual({slot["facility"] for slot in mailbox.options()[-1]}, {"agent:partner"})
+
+    async def test_cancel_with_booking_id_is_correlated_to_facility_receipt(self):
+        mailbox = Mailbox()
+        await mailbox.start()
+        option = await mailbox.confirm_latest()
+        receipt = mailbox.add(
+            FACILITY, DESK, f"booking.receipt booking_id=B1 ledger_ref=L1 slot_id={option['slot_id']}",
+        )
+        await mailbox.deliver(receipt)
+        cancelled = mailbox.add(FACILITY, DESK, "cancel booking_id=B1 reason=facility_cancelled")
+        await mailbox.deliver(cancelled)
+
+        self.assertEqual(len(mailbox.groups()), 2)
+        self.assertTrue(any(
+            row.recipient == CITIZEN and row.text.startswith(f"cancel offer_id={option['offer_id']} booking_id=B1")
+            for row in mailbox.rows
+        ))
+
     async def test_three_rounds_and_confirmation_after_limit(self):
         mailbox = Mailbox()
         await mailbox.start()
@@ -631,7 +691,19 @@ class EventAndCacheTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(receipts), 1)
         self.assertIn("Centro Prenotazioni", receipts[0].text)
         self.assertEqual(relay.writes[(LEDGER, "prescribe")], 1)
-        self.assertEqual(sum(relay.push_reads.values()), 0)
+        self.assertEqual(sum(relay.push_reads.values()), 1)
+
+    async def test_gp_acknowledges_initial_turn_before_ledger_reply(self):
+        relay = PushCity()
+        relay.ledger_latency = 0.1
+        relay.agent("agent:gp", "gp")
+        request = relay.add(CITIZEN, "agent:gp", "need:gp", "Dear Doctor, I have terrible back pain.")
+
+        await relay.dispatch(request)
+        self.assertEqual(relay.writes[(LEDGER, "prescribe")], 1)
+        self.assertFalse(any(row.recipient == CITIZEN for row in relay.rows))
+        await relay.settle()
+        self.assertTrue(any(row.recipient == CITIZEN and row.text.startswith("prescription ") for row in relay.rows))
 
     async def test_partner_valid_or_missing_consent_and_ledger_refusal(self):
         for consent in ("valid-ref", "", "denied-ref"):
