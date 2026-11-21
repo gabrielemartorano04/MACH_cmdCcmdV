@@ -198,6 +198,7 @@ class Mailbox:
         self.pause_world = False
         self.facility_unavailable = False
         self.slot_languages = {}
+        self.slot_dates = {}
         self.restart()
 
     def restart(self):
@@ -222,10 +223,12 @@ class Mailbox:
                 and (need_id is None or row.need_id == need_id)
             ]
 
-        async def say(recipient, text):
+        async def say(recipient, text, *, status=None):
             if recipient == FACILITY and self.facility_unavailable:
                 raise CapError("TARGET_NOT_VISIBLE", "facility down")
-            self.add(DESK, recipient, text)
+            row = self.add(DESK, recipient, text)
+            if status is not None:
+                self.rows[-1] = replace(row, body={"text": text, "status": status})
             if recipient == "agent:partner" and self.brain.first_word(text) == "need.request":
                 req = self.brain.fields_of(text)["request_id"]
                 self.add(recipient, DESK,
@@ -248,7 +251,7 @@ class Mailbox:
                 reply = "\n".join(
                     ["world page=1/1"]
                     + [
-                        slot(f"S{i}", date=self.slot_date,
+                        slot(f"S{i}", date=self.slot_dates.get(i, self.slot_date),
                              extra=f"doctor_lang={self.slot_languages.get(i, 'it')} doctor_gender=f")
                         for i in range(1, self.slots + 1)
                     ]
@@ -298,14 +301,16 @@ class BookingTests(unittest.IsolatedAsyncioTestCase):
         await mailbox.citizen(
             f"Buongiorno, vorrei un altro orario. cancel reason=time offer_id={first['offer_id']} lang=it"
         )
+        self.assertEqual(len(mailbox.groups()), 1)
+        await mailbox.citizen("Buongiorno, ha altre proposte? lang=it")
         self.assertEqual(len(mailbox.groups()), 2)
         self.assertTrue(all("en" in option["doctor_lang"].split("/") for option in mailbox.options()[-1]))
         self.assertIn("Scelga l’orario", mailbox.groups()[-1].text)
 
         second = mailbox.options()[-1][0]
-        await mailbox.citizen(
-            f"Mi serve un medico che parli francese. cancel reason=lang offer_id={second['offer_id']} lang=it"
-        )
+        await mailbox.citizen(f"cancel reason=lang offer_id={second['offer_id']} lang=it")
+        self.assertEqual(len(mailbox.groups()), 2)
+        await mailbox.citizen("data.response doctor_lang=fr Preferirei un medico che parli francese.")
         self.assertEqual(len(mailbox.groups()), 3)
         self.assertEqual([item["slot_id"] for item in mailbox.options()[-1]], ["S8"])
 
@@ -436,6 +441,85 @@ class BookingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(mailbox.groups()), 1)
         self.assertEqual(mailbox.brain._current_offer(mailbox.rows, DESK, CITIZEN, option["offer_id"]), {})
 
+    async def test_citizen_can_confirm_sibling_slot_before_replacement_was_sent(self):
+        mailbox = Mailbox(slots=4)
+        await mailbox.start()
+        selected, declined = mailbox.options()[0]
+        await mailbox.citizen(f"cancel offer_id={declined['offer_id']} reason=deadline")
+        self.assertEqual(len(mailbox.groups()), 1)
+        await mailbox.citizen("Mi propone altre opzioni?")
+        first, newer = mailbox.groups()
+        mailbox.rows[mailbox.rows.index(first)] = replace(first, sent_at="2026-11-21T08:55:56Z")
+        mailbox.rows[mailbox.rows.index(newer)] = replace(newer, sent_at="2026-11-21T08:57:02Z")
+        message = mailbox.add(CITIZEN, DESK, f"confirm offer_id={selected['offer_id']} consent_ref=C1")
+        message = replace(message, sent_at="2026-11-21T08:57:01Z")
+        mailbox.rows[-1] = message
+        await mailbox.deliver(message)
+        forwarded = [row for row in mailbox.rows if row.recipient == FACILITY and row.text.startswith("confirm ")]
+        self.assertEqual(len(forwarded), 1)
+        self.assertIn(f"slot_id={selected['slot_id']}", forwarded[0].text)
+
+    async def test_all_offers_declined_asks_once_and_searches_the_answered_window(self):
+        mailbox = Mailbox(slots=6)
+        await mailbox.citizen("need.request prescription_number=RX-1 lang=it")
+        options = mailbox.options()[0]
+        await mailbox.citizen(f"cancel slot_id={options[0]['slot_id']} reason=time")
+        self.assertEqual(len(mailbox.groups()), 1)
+        self.assertFalse(any("time_windows" in row.text for row in mailbox.rows if row.sender == DESK))
+        await mailbox.citizen(f"cancel offer_id={options[1]['offer_id']} reason=time")
+        await mailbox.citizen("cancel scope=all")
+        questions = [row for row in mailbox.rows if row.sender == DESK and "fields=days,time_windows" in row.text]
+        self.assertEqual(len(questions), 1)
+        self.assertIn("Quali giorni e fasce orarie le sono più comodi per la visita?", questions[0].text)
+        self.assertEqual(len(mailbox.groups()), 1)
+
+        mailbox.slot_dates = {5: "2026-11-24T13:30:00Z", 6: "2026-11-25T13:30:00Z"}
+        await mailbox.citizen("Posso martedì dalle 14 alle 16.")
+        self.assertEqual(len(mailbox.groups()), 2)
+        self.assertEqual([option["slot_id"] for option in mailbox.options()[-1]], ["S5"])
+
+    async def test_limited_time_asks_at_intake_only_if_availability_is_missing(self):
+        for details in ("", " Sono libera martedì pomeriggio."):
+            with self.subTest(details=details):
+                mailbox = Mailbox(slots=3)
+                mailbox.slot_dates = {2: "2026-11-24T13:30:00Z", 3: "2026-11-24T09:00:00Z"}
+                await mailbox.citizen(f"need.request prescription_number=RX-1 Ho pochissimo tempo.{details}")
+                if not details:
+                    self.assertFalse(mailbox.groups())
+                    self.assertTrue(any(
+                        row.sender == DESK and "Quali giorni e fasce orarie" in row.text for row in mailbox.rows
+                    ))
+                    await mailbox.citizen("data.response days=tue time_windows=14:00-16:00")
+                else:
+                    self.assertFalse(any(row.sender == DESK and "fields=days,time_windows" in row.text for row in mailbox.rows))
+                self.assertEqual([option["slot_id"] for option in mailbox.options()[0]], ["S2"])
+
+    async def test_rejecting_entire_group_reuses_known_time_window_without_a_question(self):
+        mailbox = Mailbox(slots=4)
+        mailbox.slot_dates = {3: "2026-11-23T11:30:00Z", 4: "2026-11-23T14:00:00Z"}
+        await mailbox.citizen("need.request prescription_number=RX-1 days=mon time_windows=11:00-13:00")
+        rejected = {option["slot_id"] for option in mailbox.options()[0]}
+        await mailbox.citizen("cancel scope=all")
+
+        remaining = {option["slot_id"] for option in mailbox.options()[-1]}
+        self.assertEqual(len(mailbox.groups()), 2)
+        self.assertEqual(remaining, {"S1", "S2", "S3"} - rejected)
+        self.assertFalse(any(
+            row.sender == DESK and "fields=days,time_windows" in row.text for row in mailbox.rows
+        ))
+
+    async def test_explicit_withdrawal_closes_request_and_later_confirm_is_ignored(self):
+        mailbox = Mailbox(slots=2)
+        await mailbox.start()
+        selected = mailbox.options()[0][0]
+        await mailbox.citizen("Non voglio annullare la visita.")
+        self.assertFalse(any(row.status == "closed" for row in mailbox.rows))
+        await mailbox.citizen("Rinuncio alla visita.")
+        mailbox.restart()
+        await mailbox.citizen(f"confirm offer_id={selected['offer_id']} consent_ref=C1")
+        self.assertEqual(sum(row.status == "closed" for row in mailbox.rows), 1)
+        self.assertFalse(any(row.recipient == FACILITY and row.text.startswith("confirm ") for row in mailbox.rows))
+
     async def test_late_world_reply_resumes_an_alternative_after_restart(self):
         mailbox = Mailbox()
         await mailbox.start()
@@ -554,9 +638,10 @@ class PushCity:
         self.llm_calls = []
         self.push_reads = {}
         self.llm_reply = "NONE"
+        self.history_visible = lambda row: True
 
-    def agent(self, identifier, role):
-        brain = load_brain(self.brain_path)
+    def agent(self, identifier, role, *, brain_path=None):
+        brain = load_brain(brain_path or self.brain_path)
         brain.role_of = lambda: role
         self.agents[identifier] = brain
         return brain
@@ -576,11 +661,15 @@ class PushCity:
                 row for row in self.rows if agent in (row.sender, row.recipient)
                 and (need_id is None or row.need_id == need_id)
                 and (peer is None or peer in (row.sender, row.recipient))
+                and self.history_visible(row)
             ]
 
         async def post(*, to, body, need_id, **kwargs):
             recipient, text = to, body["text"]
             row = self.add(agent, recipient, need_id, text)
+            if "status" in body:
+                row = replace(row, body=body)
+                self.rows[-1] = row
             self.writes[(recipient, text.split()[0])] += 1
             if recipient == LEDGER:
                 self.pending.add(asyncio.create_task(self.answer(row)))
@@ -669,6 +758,247 @@ async def concurrent_bookings(path=BRAIN):
 
 
 class EventAndCacheTests(unittest.IsolatedAsyncioTestCase):
+    async def test_withdrawal_cancels_verified_booking_via_the_facility_once(self):
+        relay = PushCity()
+        relay.auto_deliver_peers = True
+        desk = relay.agent(DESK, "booking_centre")
+        path = BRAIN.parents[2] / "hospital" / "agent" / "agent.py"
+        relay.agent(BRERA_HOSPITAL, "hospital", brain_path=path)
+        answer = relay.answer
+
+        async def answer_cancel(request):
+            if request.text.startswith("cancel "):
+                self.assertEqual(request.sender, BRERA_HOSPITAL)
+                self.assertEqual(request.text, "cancel hold_id=bk-1")
+                await relay.dispatch(relay.add(LEDGER, BRERA_HOSPITAL, request.need_id, "cancelled hold_id=bk-1"))
+            else:
+                await answer(request)
+
+        relay.answer = answer_cancel
+        case = "need:withdraw-booked"
+        await relay.dispatch(relay.add(CITIZEN, DESK, case, "need.request prescription_number=RX-1 lang=it"))
+        await relay.settle()
+        group = desk._offer_groups(relay.rows, DESK, CITIZEN)[0]
+        option = desk._offer_options(group.text)[0]
+        await relay.dispatch(relay.add(CITIZEN, DESK, case, f"confirm offer_id={option['offer_id']} consent_ref=C1"))
+        await relay.settle()
+        self.assertEqual(relay.writes[(CITIZEN, "booking.receipt")], 1)
+
+        withdrawal = relay.add(CITIZEN, DESK, case, "Vorrei annullare la visita.")
+        await asyncio.gather(relay.dispatch(withdrawal), relay.dispatch(withdrawal))
+        await relay.settle()
+
+        self.assertEqual(relay.writes[(BRERA_HOSPITAL, "cancel")], 1)
+        self.assertEqual(relay.writes[(LEDGER, "cancel")], 1)
+        closing = [row for row in relay.rows if row.sender == DESK and row.status == "closed"]
+        self.assertEqual(len(closing), 1)
+        self.assertIn("Ho chiesto alla struttura", closing[0].text)
+        self.assertEqual(len(desk._offer_groups(relay.rows, DESK, CITIZEN)), 1)
+
+    async def test_documented_actor_ids_reach_commit_and_yield_one_receipt(self):
+        relay = PushCity()
+        relay.auto_deliver_peers = True
+        desk = relay.agent(DESK, "booking_centre")
+        hospital = BRAIN.parents[2] / "hospital" / "agent" / "agent.py"
+        relay.agent(BRERA_HOSPITAL, "hospital", brain_path=hospital)
+        citizen = "citizen:local/dev"
+        case = "need:namespaced-citizen"
+        request = "need.request prescription_number=RX-1 service_type=hospital.physiatry lang=it"
+        await relay.dispatch(relay.add(citizen, DESK, case, request))
+        await relay.settle()
+
+        groups = desk._offer_groups(relay.rows, DESK, citizen)
+        self.assertEqual(len(groups), 1)
+        options = desk._offer_options(groups[0].text)
+        self.assertTrue(all(option.get("offer_id") and option.get("slot_id") for option in options))
+        option = options[-1]
+        consent = "cons-need-namespaced-citizen-booking"
+        text = f"confirm offer_id={option['offer_id']} consent_ref={consent}"
+        first = relay.add(citizen, DESK, case, text)
+        repeat = relay.add(citizen, DESK, case, text)
+        await asyncio.gather(relay.dispatch(first), relay.dispatch(repeat))
+        await relay.settle()
+
+        forwarded = [row for row in relay.rows if row.recipient == BRERA_HOSPITAL and row.text.startswith("confirm ")]
+        self.assertEqual(len(forwarded), 1)
+        self.assertEqual(desk.fields_of(forwarded[0].text)["slot_id"], option["slot_id"])
+        writes = [row for row in relay.rows if row.recipient == LEDGER and row.text.startswith(("hold ", "commit "))]
+        self.assertEqual([desk.first_word(row.text) for row in writes], ["hold", "commit"])
+        self.assertTrue(all(desk.fields_of(row.text)["consent_ref"] == consent for row in writes))
+        receipts = [row for row in relay.rows if row.recipient == citizen and row.text.startswith("booking.receipt ")]
+        self.assertEqual(len(receipts), 1)
+        self.assertIn("ledger_ref=ledger-ref-1", receipts[0].text)
+
+    async def test_receipt_waits_for_correlated_confirmation_in_history(self):
+        relay = PushCity()
+        relay.auto_deliver_peers = True
+        desk = relay.agent(DESK, "booking_centre")
+        relay.agent(BRERA_HOSPITAL, "hospital")
+        case = "need:receipt-history-lag"
+
+        def visible(row):
+            if row.sender != DESK or not row.text.startswith("confirm "):
+                return True
+            receipt = next((
+                item for item in relay.rows
+                if item.sender == BRERA_HOSPITAL and item.recipient == DESK and item.text.startswith("booking.receipt ")
+            ), None)
+            return receipt is None or relay.history_reads[(DESK, receipt.msg_id)] != 1
+
+        relay.history_visible = visible
+        await relay.dispatch(relay.add(CITIZEN, DESK, case, "need.request prescription_number=RX-1 lang=it"))
+        await relay.settle()
+        group = desk._offer_groups(relay.rows, DESK, CITIZEN)[0]
+        option = desk._offer_options(group.text)[0]
+        await relay.dispatch(relay.add(CITIZEN, DESK, case, f"confirm offer_id={option['offer_id']} consent_ref=C1"))
+        await relay.settle()
+
+        self.assertEqual(relay.writes[(LEDGER, "commit")], 1)
+        receipts = [row for row in relay.rows if row.recipient == CITIZEN and row.text.startswith("booking.receipt ")]
+        self.assertEqual(len(receipts), 1)
+        self.assertIn("ledger_ref=ledger-ref-1", receipts[0].text)
+
+    async def test_booking_completes_when_ledger_reads_appear_only_in_history(self):
+        relay = PushCity()
+        relay.auto_deliver_peers = True
+        desk = relay.agent(DESK, "booking_centre")
+        relay.agent(BRERA_HOSPITAL, "hospital")
+        answer = relay.answer
+
+        async def history_only(request):
+            if request.sender != DESK:
+                await answer(request)
+                return
+            await asyncio.sleep(0.02)
+            data = desk.fields_of(request.text)
+            if request.text.startswith("prescription "):
+                reply = f"prescription prescription_number={data['prescription_number']} procedure=VIS-FIS priority=B state=issued"
+            elif request.text == "agenda":
+                reply = "agenda agenda_now=2026-11-23T09:00:00Z"
+            else:
+                line = slot("SAFE", "asst-brera-h1", "2026-11-24T11:00:00Z").replace(FACILITY, BRERA_HOSPITAL)
+                reply = f"world page=1/1 procedure=VIS-FIS\n{line}"
+            relay.add(LEDGER, DESK, request.need_id, reply)
+
+        relay.answer = history_only
+        case = "need:history-only"
+        await relay.dispatch(relay.add(CITIZEN, DESK, case, "need.request prescription_number=RX-1 lang=it"))
+        await relay.settle()
+        offers = desk._offer_groups(relay.rows, DESK, CITIZEN)
+        self.assertEqual(len(offers), 1)
+        option = desk._offer_options(offers[0].text)[0]
+        await relay.dispatch(relay.add(CITIZEN, DESK, case, f"confirm offer_id={option['offer_id']} consent_ref=C1"))
+        await relay.settle()
+        self.assertEqual(relay.writes[(LEDGER, "prescription")], 1)
+        self.assertEqual(relay.writes[(LEDGER, "commit")], 1)
+        receipts = [row for row in relay.rows if row.recipient == CITIZEN and row.text.startswith("booking.receipt ")]
+        self.assertEqual(len(receipts), 1)
+        self.assertIn("ledger_ref=ledger-ref-1", receipts[0].text)
+
+    async def test_later_turn_recovers_a_ledger_reply_that_missed_the_read_budget(self):
+        relay = PushCity()
+        desk = relay.agent(DESK, "booking_centre")
+        desk._BOOKING_HISTORY_RETRY = 0
+        answer = relay.answer
+
+        async def pause_prescription(request):
+            if not request.text.startswith("prescription "):
+                await answer(request)
+
+        relay.answer = pause_prescription
+        case = "need:late-history"
+        await relay.dispatch(relay.add(CITIZEN, DESK, case, "need.request prescription_number=RX-1 lang=it"))
+        self.assertFalse(desk._offer_groups(relay.rows, DESK, CITIZEN))
+        relay.add(LEDGER, DESK, case, "prescription prescription_number=RX-1 procedure=VIS-FIS priority=B state=issued")
+
+        desk._BOOKING_HISTORY_RECHECK = 0
+        other = relay.add("citizen:other", DESK, "need:other", "Vorrei prenotare")
+        await relay.dispatch(other)
+        await relay.settle()
+
+        offers = desk._offer_groups(relay.rows, DESK, CITIZEN)
+        self.assertEqual([offer.need_id for offer in offers], [case])
+        self.assertEqual(relay.writes[(LEDGER, "prescription")], 1)
+
+    async def test_first_offer_omits_soonest_slot_when_other_preferred_slots_have_time(self):
+        relay = PushCity()
+        desk = relay.agent(DESK, "booking_centre")
+        answer = relay.answer
+
+        async def answer_with_short_slot(request):
+            if not request.text.startswith("world procedure="):
+                await answer(request)
+                return
+            lines = [
+                slot("SOON", "asst-brera-h1", "2026-11-23T11:00:00Z"),
+                slot("SAFE", "asst-brera-h1", "2026-11-24T11:00:00Z"),
+            ]
+            reply = "world page=1/1 procedure=VIS-FIS\n" + "\n".join(lines)
+            await relay.dispatch(relay.add(LEDGER, DESK, request.need_id, reply))
+
+        relay.answer = answer_with_short_slot
+        await relay.dispatch(relay.add(
+            CITIZEN, DESK, "need:early-risk", "need.request prescription_number=RX-1 lang=it gender=f days=mon/tue",
+        ))
+        await relay.settle()
+        group = desk._offer_groups(relay.rows, DESK, CITIZEN)[0]
+        self.assertEqual([option["slot_id"] for option in desk._offer_options(group.text)], ["SAFE"])
+
+    async def test_priority_deadline_is_anchored_to_request_before_slow_ledger_read(self):
+        relay = PushCity()
+        desk = relay.agent(DESK, "booking_centre")
+        sampled_at = datetime.now(timezone.utc) + timedelta(seconds=1)
+        answer = relay.answer
+
+        async def delayed_agenda(request):
+            if request.text == "agenda":
+                row = relay.add(LEDGER, DESK, request.need_id, "agenda agenda_now=2026-12-15T16:46:00Z")
+                row = replace(row, sent_at=sampled_at.isoformat())
+                relay.rows[-1] = row
+                await relay.dispatch(row)
+            elif request.text.startswith("world procedure="):
+                lines = [
+                    slot("VALID", "asst-brera-h1", "2026-12-17T10:30:00Z"),
+                    slot("BEYOND", "asst-brera-h1", "2026-12-17T14:30:00Z"),
+                ]
+                reply = "world page=1/1 procedure=VIS-FIS\n" + "\n".join(lines)
+                await relay.dispatch(relay.add(LEDGER, DESK, request.need_id, reply))
+            else:
+                await answer(request)
+
+        relay.answer = delayed_agenda
+        request = relay.add(CITIZEN, DESK, "need:priority-anchor", "need.request prescription_number=RX-1 lang=it")
+        request = replace(request, sent_at=(sampled_at - timedelta(minutes=5)).isoformat())
+        relay.rows[-1] = request
+        await relay.dispatch(request)
+        await relay.settle()
+
+        group = desk._offer_groups(relay.rows, DESK, CITIZEN)[0]
+        self.assertEqual(desk.fields_of(group.text)["booking_deadline"], "2026-12-17T12:46:00+01:00")
+        self.assertEqual([item["slot_id"] for item in desk._offer_options(group.text)], ["VALID"])
+
+    async def test_facility_cancellation_rebooks_before_citizen_notice_reaches_history(self):
+        relay = PushCity()
+        desk = relay.agent(DESK, "booking_centre")
+        relay.history_visible = lambda row: not (
+            row.sender == DESK and row.recipient == CITIZEN and row.text.startswith("cancel ")
+        )
+        case = "need:facility-cancellation"
+        await relay.dispatch(relay.add(CITIZEN, DESK, case, "need.request prescription_number=RX-1 lang=it"))
+        await relay.settle()
+        group = desk._offer_groups(relay.rows, DESK, CITIZEN)[0]
+        option = desk._offer_options(group.text)[0]
+        await relay.dispatch(relay.add(CITIZEN, DESK, case, f"confirm offer_id={option['offer_id']} consent_ref=C1"))
+
+        cancellation = f"cancel offer_id={option['offer_id']} reason=no_availability"
+        await relay.dispatch(relay.add(option["facility"], DESK, case, cancellation))
+        await relay.settle()
+
+        groups = desk._offer_groups(relay.rows, DESK, CITIZEN)
+        self.assertEqual(len(groups), 2)
+        replacement_slots = {item["slot_id"] for item in desk._offer_options(groups[-1].text)}
+        self.assertNotIn(option["slot_id"], replacement_slots)
+
     async def test_facility_recovers_history_only_replies_and_forwards_a_single_receipt(self):
         relay = PushCity()
         relay.auto_deliver_peers = True
@@ -711,6 +1041,60 @@ class EventAndCacheTests(unittest.IsolatedAsyncioTestCase):
         receipts = [row for row in relay.rows if row.text.startswith("booking.receipt ")]
         self.assertEqual([row.recipient for row in receipts], [DESK, CITIZEN])
         self.assertTrue(all("booking_id=B1 ledger_ref=ref-1" in row.text for row in receipts))
+
+    async def test_late_held_and_committed_pushes_resume_without_duplicate_writes(self):
+        relay = PushCity()
+        relay.auto_deliver_peers = True
+        desk = relay.agent(DESK, "booking_centre")
+        specialist = "agent:specialist"
+        path = BRAIN.parents[2] / "specialist" / "agent" / "agent.py"
+        facility = relay.agent(specialist, "specialist_care", brain_path=path)
+        until = facility._until
+        answer = relay.answer
+
+        async def short_wait(*args, **kwargs):
+            return await until(*args, **({"timeout": 0.025} | kwargs))
+
+        async def delay_writes(request):
+            if request.sender == specialist:
+                self.assertIn(desk.first_word(request.text), {"hold", "commit"})
+            elif request.text.startswith("prescription "):
+                reply = "prescription prescription_number=RX-1 procedure=VIS-CARD priority=B state=issued"
+                await relay.dispatch(relay.add(LEDGER, DESK, request.need_id, reply))
+            elif request.text.startswith("world procedure="):
+                line = f"slot_id=card-1 doctor_id=asst-brera-s1 facility={specialist} procedure=VIS-CARD agenda_date=2026-11-24T11:00:00Z"
+                reply = f"world page=1/1 procedure=VIS-CARD\n{line}"
+                await relay.dispatch(relay.add(LEDGER, DESK, request.need_id, reply))
+            else:
+                await answer(request)
+
+        facility._until = short_wait
+        relay.answer = delay_writes
+        case = "need:late-booking-writes"
+        await relay.dispatch(relay.add(CITIZEN, DESK, case, "need.request prescription_number=RX-1 lang=it"))
+        await relay.settle()
+        group = desk._offer_groups(relay.rows, DESK, CITIZEN)[0]
+        option = desk._offer_options(group.text)[0]
+        await relay.dispatch(relay.add(CITIZEN, DESK, case, f"confirm offer_id={option['offer_id']} consent_ref=C8"))
+        await relay.settle()
+        self.assertEqual(relay.writes[(LEDGER, "hold")], 1)
+        self.assertEqual(relay.writes[(LEDGER, "commit")], 0)
+
+        held = relay.add(LEDGER, specialist, case, f"held slot_id={option['slot_id']} hold_id=H1 fence=7")
+        await asyncio.gather(relay.dispatch(held), relay.dispatch(held))
+        await relay.settle()
+        commit = next(row for row in relay.rows if row.recipient == LEDGER and row.text.startswith("commit "))
+        self.assertIn("consent_ref=C8 fence=7", commit.text)
+        self.assertFalse(any(row.text.startswith("booking.receipt ") for row in relay.rows))
+
+        committed = relay.add(LEDGER, specialist, case, "committed hold_id=H1 booking_id=B1 ledger_ref=L1")
+        await asyncio.gather(relay.dispatch(committed), relay.dispatch(committed))
+        await relay.settle()
+        self.assertEqual(relay.writes[(LEDGER, "hold")], 1)
+        self.assertEqual(relay.writes[(LEDGER, "commit")], 1)
+        receipts = [row for row in relay.rows if row.recipient == CITIZEN and row.text.startswith("booking.receipt ")]
+        self.assertEqual(len(receipts), 1)
+        self.assertIn("booking_id=B1 ledger_ref=L1", receipts[0].text)
 
     async def test_unmatched_held_cannot_borrow_another_slots_consent(self):
         relay = PushCity()
@@ -784,7 +1168,7 @@ class EventAndCacheTests(unittest.IsolatedAsyncioTestCase):
 
         relay.answer = answer
         case = "need:four-refusals"
-        initial = relay.add(CITIZEN, DESK, case, "need.request prescription_number=RX-1 lang=it")
+        initial = relay.add(CITIZEN, DESK, case, "need.request prescription_number=RX-1 lang=it days=tue")
         await relay.dispatch(initial)
         await relay.settle()
         first = brain._offer_groups(relay.rows, DESK, CITIZEN)[0]
@@ -842,7 +1226,8 @@ class EventAndCacheTests(unittest.IsolatedAsyncioTestCase):
         await relay.settle()
         self.assertEqual(len(held), 2)
         self.assertFalse(any(row.text.startswith("offer ") for row in relay.rows))
-        self.assertEqual(sum(relay.history_reads.values()), 20)
+        # Both shared reads use one originating mailbox and two fallback attempts.
+        self.assertEqual(sum(relay.history_reads.values()), 22)
         if restart:
             brain = relay.agent(DESK, "booking_centre")
             brain._BOOKING_PUSH_WAIT = 0.04
@@ -858,7 +1243,7 @@ class EventAndCacheTests(unittest.IsolatedAsyncioTestCase):
         offers = [row for row in relay.rows if row.sender == DESK and row.text.startswith("offer ")]
         self.assertEqual(Counter(row.need_id for row in offers), {row.need_id: 1 for row in initial})
         self.assertEqual(len(held), 2, "the shared queries should not be sent again")
-        self.assertLessEqual(sum(relay.history_reads.values()), 41)
+        self.assertLessEqual(sum(relay.history_reads.values()), 45 if restart else 43)
 
     async def _book_at_campaign_date(self, date, *, priority="B", preferences="", slot_date=None, echo_day=True):
         relay = PushCity()
@@ -1179,12 +1564,16 @@ class RegressionTests(unittest.IsolatedAsyncioTestCase):
         second = await mailbox.confirm_latest()
         self.assertEqual(second["slot_id"], "S2")
 
-        # 2. Citizen cancel without extra prose gets a replacement group
+        # 2. Declining one option preserves the sibling offer.
         mailbox2 = Mailbox(slots=4)
         await mailbox2.start()
         g1_offer = mailbox2.options()[0][0]
         await mailbox2.citizen(f"cancel offer_id={g1_offer['offer_id']} reason=time")
-        self.assertEqual(len(mailbox2.groups()), 2)
+        self.assertEqual(len(mailbox2.groups()), 1)
+        remaining = mailbox2.options()[0][1]
+        self.assertEqual(
+            mailbox2.brain._current_offer(mailbox2.rows, DESK, CITIZEN, remaining["offer_id"]), remaining,
+        )
 
     async def test_free_text_prescription_and_expired_recheck(self):
         relay = PushCity()

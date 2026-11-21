@@ -42,6 +42,7 @@ _PREFERRED_LEAD = timedelta(minutes=45)
 # Agenda runs 60x: with relay deliveries at 3-5 min, offer -> confirm -> hold takes 15-25 agenda hours (reason=past).
 _MIN_LEAD = timedelta(hours=24)
 _MIN_LEAD_URGENT = timedelta(minutes=30)
+_PREFERRED_URGENT_LEAD = timedelta(hours=4)
 _REBOOK_LEAD = timedelta(hours=1)
 _FACILITY_CONFIRM_LEAD = timedelta(minutes=30)
 _FACILITY_SERVICES = {
@@ -72,7 +73,11 @@ _EXTRA_CLINICAL = re.compile(r"\bdosaggi[oa]?\b", re.IGNORECASE)
 _LOG = logging.getLogger("care")
 _LEDGER_WAIT = 7.0
 _BOOKING_PUSH_WAIT = 0.15
+_BOOKING_HISTORY_WAIT = 0.8
+_BOOKING_HISTORY_RETRY = 0.35
+_BOOKING_HISTORY_RECHECK = 12
 _BOOKING_REPLY_WINDOW = 16 * 60
+_AGENDA_SAMPLE_TTL = 75
 _PULL_TRIES = 3
 _PULL_PAUSE = 0.25
 _PUSH_GRACE = 0.05
@@ -508,6 +513,8 @@ async def main(need: Need, city: City) -> None:
         return
     if role == "booking_centre":
         await _booking_turn(city, message)
+        await _recheck_pending_booking_history(city)
+        await _resume_bookings(city.agent_id)
         return
     key = (city.agent_id, message.need_id or message.msg_id)
     async with _case_gate(_TURN_GATES, key):
@@ -692,8 +699,8 @@ _DELIVERING: dict[tuple[str, str, str, str], asyncio.Future[bool]] = {}
 _WAIT_SEND: ContextVar[tuple[City, list[Message]] | None] = ContextVar("wait_send", default=None)
 
 
-async def _post(city: City, to: str, payload: str) -> None:
-    msg_id = await city.say(to, payload)
+async def _post(city: City, to: str, payload: str, *, status: str | None = None) -> str:
+    msg_id = await city.say(to, payload, status=status) if status else await city.say(to, payload)
     capture = _WAIT_SEND.get()
     inbound = city.inbound
     if capture is not None and capture[0] is city and isinstance(msg_id, str) and msg_id and inbound is not None:
@@ -703,14 +710,17 @@ async def _post(city: City, to: str, payload: str) -> None:
             "chat", city.agent_id, msg_id, need_id=inbound.need_id, conversation_id=inbound.conversation_id,
             recipient=to, body={"text": payload},
         ))
+    return msg_id
 
 
-async def _say(city: City, to: str, text: str, *, delivery_key: str = "") -> bool:
+async def _say(
+    city: City, to: str, text: str, *, delivery_key: str = "", status: str | None = None,
+) -> bool:
     payload = text[:2000]
     inbound = city.inbound
     if (to == LEDGER and not delivery_key) or inbound is None or not inbound.need_id:
         try:
-            await _post(city, to, payload)
+            await _post(city, to, payload, status=status)
         except CapError:
             return False
         return True
@@ -731,7 +741,7 @@ async def _say(city: City, to: str, text: str, *, delivery_key: str = "") -> boo
     pending = _DELIVERING[key] = asyncio.get_running_loop().create_future()
     delivered = False
     try:
-        await _post(city, to, payload)
+        await _post(city, to, payload, status=status)
         delivered = True
         _DELIVERED[key] = time.monotonic()
         return True
@@ -1288,13 +1298,39 @@ def _agenda_now(chat: list[Message]) -> datetime | None:
         if sampled_at is None:
             return sample
         elapsed = max(timedelta(), datetime.now(timezone.utc) - sampled_at) * 60
-        now = _agenda_local(sample)
-        if not elapsed:
-            return now
-        day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-        whole_days, time_of_day = divmod(now - day_start + elapsed, timedelta(days=1))
-        return _after_agenda_days(day_start, whole_days) + time_of_day
+        return _shift_agenda(sample, elapsed)
     return None
+
+
+def _shift_agenda(sample: datetime, offset: timedelta) -> datetime:
+    local = _agenda_local(sample)
+    day_start = local.replace(hour=0, minute=0, second=0, microsecond=0)
+    days, time_of_day = divmod(local - day_start + offset, timedelta(days=1))
+    return _after_agenda_days(day_start, days) + time_of_day
+
+
+def _booking_window_start(
+    chat: list[Message], agent: str, citizen: str, now: datetime, *, renewed_number: str | None,
+) -> datetime:
+    received = next((
+        at for row in chat
+        if row.sender == citizen and row.recipient == agent
+        and understood(row).type in {"need.request", "data.response"}
+        and (renewed_number is None or _number([row]) == renewed_number)
+        and (at := _when(row.sent_at)) is not None
+    ), None)
+    initial_sample = None
+    for row in chat:
+        if row.sender != LEDGER or first_word(row.text) != "agenda":
+            continue
+        sample = _when(fields_of(row.text).get("agenda_now", ""))
+        if sample is None:
+            continue
+        initial_sample = initial_sample or sample
+        sampled_at = _when(row.sent_at)
+        if received is not None and sampled_at is not None:
+            return _shift_agenda(sample, (received - sampled_at) * 60)
+    return now if renewed_number is not None else initial_sample or now
 
 
 def _weekday_slot(slot: dict[str, str], at: datetime | None = None) -> bool:
@@ -1308,20 +1344,20 @@ def _weekday_slot(slot: dict[str, str], at: datetime | None = None) -> bool:
 
 def _after_agenda_days(now: datetime, days: int) -> datetime:
     deadline = _agenda_local(now)
+    step = 1 if days >= 0 else -1
     while days:
-        deadline += timedelta(days=1)
+        deadline += timedelta(days=step)
         if deadline.weekday() < 5:
-            days -= 1
+            days -= step
     return deadline
 
 
 def _slot_day(slot: dict[str, str], at: datetime | None = None) -> str:
-    day = slot.get("day") or slot.get("agenda_day")
-    if day:
-        return day.lower()
     if at is None:
         at = _when(slot.get("at") or slot.get("agenda_date") or "")
-    return ("mon", "tue", "wed", "thu", "fri", "sat", "sun")[_agenda_local(at).weekday()] if at else ""
+    if at is not None:
+        return ("mon", "tue", "wed", "thu", "fri", "sat", "sun")[_agenda_local(at).weekday()]
+    return (slot.get("agenda_day") or slot.get("day") or "").lower()[:3]
 
 
 def _preference_penalty(
@@ -1393,7 +1429,7 @@ def fitting(
         reserved_u = _is_urgent_reserve(slot)
         if reserved_u and priority != "U":
             continue
-        lead = _MIN_LEAD_URGENT if priority == "U" else _MIN_LEAD
+        lead = _PREFERRED_URGENT_LEAD if priority == "U" else _MIN_LEAD
         expiry = _when(slot.get("expiry", "")) or at
         if not _weekday_slot(slot, at) or min(at, expiry) <= now + min_lead or (horizon is not None and at > horizon):
             continue
@@ -1427,7 +1463,7 @@ def fitting(
             slot["gender_unverified"] = "true"
         if language_match is LanguageMatch.UNKNOWN:
             slot["language_unverified"] = "true"
-        near_lead = at <= now + lead
+        near_lead = min(at, expiry) <= now + lead
         if near_lead:
             slot["near_lead"] = "true"
         penalty = _preference_penalty(slot, _slot_day(slot, at), gender, days, doctor)
@@ -1447,9 +1483,15 @@ def _diverse_offers(
     gender: str | None,
     days: set[str] | None,
     doctors: dict[str, dict[str, str]],
+    for_citizen: bool = False,
 ) -> list[dict[str, str]]:
     """Prefer the best matches, then cover different days, doctors and known genders."""
     remaining = list(slots)
+    if for_citizen:
+        # The citizen can choose the earliest slot regardless of the order of our lines.
+        remaining = [
+            slot for slot in slots if slot.get("near_lead") != "true" and slot.get("language_unverified") != "true"
+        ] or remaining
     selected: list[dict[str, str]] = []
     seen_days: set[str] = set()
     seen_doctors: set[str] = set()
@@ -2102,6 +2144,63 @@ def _trigger(label: str, value: str) -> str:
     return hashlib.sha256(f"{label}:{value}".encode()).hexdigest()[:20]
 
 
+_WITHDRAW_VISIT = re.compile(
+    r"\b(?:rinuncio\s+(?:alla\s+visita|all['’]appuntamento)|"
+    r"(?:annullo|(?:vorrei|voglio|devo)\s+(?:annullare|cancellare))\s+"
+    r"(?:la\s+(?:visita|prenotazione)|l['’]appuntamento)|"
+    r"non\s+(?:voglio|intendo|mi\s+serve)\s+pi[uù]\b.{0,30}\b(?:visita|appuntamento|prenotazione)|"
+    r"cancel\s+my\s+(?:visit|appointment|booking)|"
+    r"no\s+longer\s+(?:need|want)\b.{0,25}\b(?:visit|appointment|booking))\b",
+    re.IGNORECASE,
+)
+_LIMITED_TIME = re.compile(
+    r"\b(?:pochissim[oa]\s+(?:tempo|disponibilit[aà])|poc[oa]\s+(?:tempo|disponibilit[aà])|"
+    r"non ho molto tempo|sempre di corsa|fatico a trovare tempo|"
+    r"(?:very )?little time|limited availability|not much time)\b",
+    re.IGNORECASE,
+)
+
+
+def _withdraws_booking(message: Message) -> bool:
+    if not message.sender.startswith("citizen:"):
+        return False
+    fields = _citizen_fields(message)
+    reason = str(fields.get("reason", "")).lower()
+    if understood(message).type == "cancel":
+        if reason in {"withdraw", "withdrawal", "withdrawn", "patient_withdrawal", "no_longer_needed"}:
+            return True
+        if fields.get("booking_id") and reason not in {"reschedule", "time", "deadline", "lang"}:
+            return True
+    prose = message.text.strip()
+    if re.fullmatch(r"(?:rinuncio|lasciamo perdere|non mi serve pi[uù])(?:[, ]+grazie)?[.!]?", _prose_of(prose), re.I):
+        return True
+    return any(
+        not re.search(
+            r"\b(?:non(?:\s+(?:voglio|vorrei|intendo))?|(?:do not|don't)(?:\s+want to)?|"
+            r"se|if|posso|can i|how do i|how can i)\s*$", prose[:match.start()], re.I,
+        )
+        for match in _WITHDRAW_VISIT.finditer(prose)
+    )
+
+
+def _declined_offer_ids(message: Message, options: list[dict[str, str]]) -> set[str]:
+    fields = _citizen_fields(message)
+    if fields.get("booking_id") or _withdraws_booking(message):
+        return set()
+    offer_id, slot_id = fields.get("offer_id"), fields.get("slot_id")
+    entire_group = (
+        fields.get("scope") == "all" or str(fields.get("all", "")).lower() == "true"
+        or fields.get("reason") in {"all", "declined_all", "reject_all", "no_options"}
+    )
+    return {
+        option["offer_id"] for option in options
+        if entire_group or (
+            (not offer_id or option["offer_id"] == offer_id)
+            and (not slot_id or option.get("slot_id") == slot_id)
+        )
+    }
+
+
 def _asks_alternative(chat: list[Message], message: Message) -> bool:
     if not message.sender.startswith("citizen:"):
         return False
@@ -2136,20 +2235,27 @@ def _rejected_slots(chat: list[Message], agent: str, citizen: str) -> set[str]:
         for option in _offer_options(row.text) if option.get("slot_id") and option.get("offer_id")
     }
     rejected: set[str] = set()
+    current: list[dict[str, str]] = []
     for row in chat:
+        if row.sender == agent and row.recipient == citizen and first_word(row.text) == "offer":
+            current = _offer_options(row.text)
         if row.sender == agent and row.recipient == citizen and first_word(row.text) == "cancel":
             slot_id = by_offer.get(fields_of(row.text).get("offer_id", ""))
             if slot_id:
                 rejected.add(slot_id)
         elif row.sender == citizen and row.recipient == agent and understood(row).type == "cancel":
-            slot_id = by_offer.get(_citizen_fields(row).get("offer_id"))
-            if slot_id:
-                rejected.add(slot_id)
+            fields = _citizen_fields(row)
+            declined = _declined_offer_ids(row, current)
+            offer_id = fields.get("offer_id")
+            if not declined and isinstance(offer_id, str) and offer_id in by_offer:
+                declined = _declined_offer_ids(row, [{"offer_id": offer_id, "slot_id": by_offer[offer_id]}])
+            rejected.update(by_offer[offer_id] for offer_id in declined if offer_id in by_offer)
     return rejected
 
 
 def _pending_alternative(
     chat: list[Message], agent: str, citizen: str, groups: list[Message], served: set[str],
+    *, keep_other_offers: bool = False,
 ) -> tuple[str, int, bool]:
     """Find an unserved alternative request, citizen cancel, or accepted facility cancellation.
 
@@ -2159,9 +2265,13 @@ def _pending_alternative(
         return "", -1, False
     last_group = groups[-1]
     last_offer = next(i for i, row in enumerate(chat) if row.msg_id == last_group.msg_id)
-    group_offers = {
-        option["offer_id"] for option in _offer_options(last_group.text) if option.get("offer_id")
+    options = _offer_options(last_group.text)
+    now = _agenda_now(chat)
+    open_offers = {
+        option["offer_id"] for option in options
+        if now is None or (expiry := _when(option.get("expiry") or option.get("agenda_date", ""))) is None or expiry > now
     }
+    declined: set[str] = set()
     first_citizen_cancel_idx = -1
     for index in range(len(chat) - 1, last_offer, -1):
         row = chat[index]
@@ -2172,14 +2282,17 @@ def _pending_alternative(
         if understood(row).type != "cancel" and _asks_alternative(chat, row) and _trigger("citizen", row.msg_id) not in served:
             return _trigger("citizen", row.msg_id), index, False
         if row.sender == citizen and row.recipient == agent and understood(row).type == "cancel":
-            cancelled_id = _citizen_fields(row).get("offer_id", "")
-            if cancelled_id and cancelled_id not in group_offers:
+            if not _is_later(last_group, row):
+                continue
+            targets = _declined_offer_ids(row, options)
+            if not targets:
                 trig = _trigger("citizen", row.msg_id)
-                if _asks_alternative(chat, row) and trig not in served:
+                if not keep_other_offers and _asks_alternative(chat, row) and trig not in served:
                     return trig, index, False
                 continue
+            declined.update(targets)
             first_citizen_cancel_idx = index
-    if first_citizen_cancel_idx != -1:
+    if first_citizen_cancel_idx != -1 and (not keep_other_offers or not open_offers - declined):
         # Coalesce multiple citizen cancels for the same offer group into one replacement batch.
         trig = _trigger("group_cancel", last_group.msg_id)
         if trig not in served:
@@ -2334,6 +2447,11 @@ def _free_preference(chat: list[Message], key: str) -> str | list[str] | None:
 def _booking_preference(chat: list[Message], key: str, *aliases: str) -> object | None:
     for row in reversed(chat):
         if row.sender.startswith("citizen:"):
+            if key == "days" and understood(row).type == "cancel":
+                fields = _citizen_fields(row)
+                for name in (*aliases, key):
+                    if fields.get(name):
+                        return fields[name]
             value = _preference([row], *aliases, key) or _free_preference([row], key)
             if value:
                 return value
@@ -2355,7 +2473,7 @@ def _number(chat: list[Message]) -> str | None:
 
 def _gender(chat: list[Message]) -> str | None:
     value = _booking_preference(chat, "gender", "gender_preference")
-    return value.lower() if isinstance(value, str) and value.lower() in {"m", "f"} else None
+    return (_normalize_gender(value) or None) if isinstance(value, str) else None
 
 
 def _days(chat: list[Message]) -> set[str] | None:
@@ -2369,6 +2487,82 @@ def _days(chat: list[Message]) -> set[str] | None:
     }
     return {weekdays[p.strip().lower()[:3]] for p in parts
             if isinstance(p, str) and p.strip().lower()[:3] in weekdays} or None
+
+
+_CLOCK_TIME = r"(?:[01]?\d|2[0-4])(?:[:.][0-5]\d)?"
+_TIME_RANGE = re.compile(
+    rf"\b(?:dalle?\s+|from\s+)?({_CLOCK_TIME})\s*(?:-|–|—|alle?|to)\s*({_CLOCK_TIME})(?!\d|[:.]\d)"
+)
+_TIME_BOUND = re.compile(rf"\b(dopo|after|prima|before)\s+(?:(?:le|delle)\s+)?({_CLOCK_TIME})(?!\d|[:.]\d)")
+_TIME_PERIODS = (
+    (r"\b(?:mattina|mattino|morning)\b", 8 * 60, 13 * 60),
+    (r"\b(?:pomeriggio|afternoon)\b", 13 * 60, 18 * 60),
+    (r"\b(?:sera|evening)\b", 18 * 60, 24 * 60),
+)
+_DAY_NAMES = "|".join(_FREE_DAYS.values())
+_SCHEDULE_CLAUSE = re.compile(
+    rf"[;|]|\s+(?:o|oppure|or)\s+|(?:,\s*|\s+(?:e|and)\s+)(?=(?:{_DAY_NAMES})\b)"
+)
+
+
+def _clock_minutes(value: str) -> int:
+    hour, _, minutes = value.replace(".", ":").partition(":")
+    return int(hour) * 60 + int(minutes or "0")
+
+
+def _booking_windows(chat: list[Message]) -> list[tuple[set[str] | None, int, int]]:
+    for row in reversed(chat):
+        if not row.sender.startswith("citizen:") or understood(row).type not in {"need.request", "data.response", "cancel"}:
+            continue
+        fields = _citizen_fields(row)
+        declared = fields.get("time_windows") or fields.get("time_window") or fields.get("preferred_times")
+        if isinstance(declared, (tuple, list)):
+            declared = "; ".join(value for value in declared if isinstance(value, str))
+        text = declared if isinstance(declared, str) else _prose_of(row.text)
+        text = text.lower().replace("_", " ").translate(str.maketrans("àèéìòù", "aeeiou"))
+        windows = []
+        day_only: set[str] = set()
+        for clause in _SCHEDULE_CLAUSE.split(text):
+            if re.search(r"\b(?:non posso|non sono disponibile|can(?:not|'t)|not available)\b", clause):
+                continue
+            days = {day for day, pattern in _FREE_DAYS.items() if re.search(rf"\b(?:{pattern})\b", clause)}
+            ranges = [
+                (_clock_minutes(match[1]), _clock_minutes(match[2]))
+                for match in _TIME_RANGE.finditer(clause)
+                if declared or ":" in match[0] or "." in match[0]
+                or match[0].startswith(("dall", "from")) or match[0] == clause.strip()
+            ]
+            for bound, value in _TIME_BOUND.findall(clause):
+                minute = _clock_minutes(value)
+                ranges.append((minute, 24 * 60) if bound in {"dopo", "after"} else (0, minute))
+            if not ranges:
+                ranges = [(start, end) for pattern, start, end in _TIME_PERIODS if re.search(pattern, clause)]
+                if not ranges:
+                    day_only.update(days)
+            windows.extend(
+                (days or _days([row]), start, end) for start, end in ranges if 0 <= start < end <= 24 * 60
+            )
+        if windows:
+            if day_only:
+                windows.append((day_only, 0, 24 * 60))
+            return windows
+    return []
+
+
+def _within_booking_schedule(
+    slot: dict[str, str], days: set[str] | None, windows: list[tuple[set[str] | None, int, int]],
+) -> bool:
+    day = _slot_day(slot)
+    if days and day not in days:
+        return False
+    if not windows:
+        return True
+    at = _when(slot.get("at") or slot.get("agenda_date", ""))
+    if at is None:
+        return False
+    local = _agenda_local(at)
+    minutes = local.hour * 60 + local.minute
+    return any((not window_days or day in window_days) and start <= minutes < end for window_days, start, end in windows)
 
 
 def _prescription_reply(chat: list[Message], number: str) -> dict[str, str] | None:
@@ -2515,9 +2709,11 @@ def _offer_line(slot: dict[str, str], number: str | None, priority: str | None) 
         parts.append(f"partner_offer_id={slot['partner_offer_id']}")
     languages = slot.get("doctor_lang")
     if languages:
-        parts.extend((f"doctor_lang={languages}", f"languages={languages}"))
+        parts.append(f"doctor_lang={languages}")
     if slot.get("wheelchair") == "true":
         parts.append("wheelchair=true")
+    if _is_urgent_reserve(slot):
+        parts.append("urgent_reserve=true")
     return " ".join(parts)
 
 
@@ -2616,13 +2812,14 @@ class _Sent:
     def __init__(self) -> None:
         self.groups: dict[str, set[str]] = {}
         self.refreshing = ""
+        self.withdrawn = False
 
 
 async def _send_offer_group(
     city: City, citizen: str, text: str, sent: _Sent, trigger: str,
 ) -> bool:
     slots = {option["slot_id"] for option in _offer_options(text) if option.get("slot_id")}
-    if not slots or not await _say(city, citizen, text):
+    if sent.withdrawn or not slots or not await _say(city, citizen, text):
         return False
     sent.groups[trigger] = slots
     return True
@@ -2691,8 +2888,10 @@ class _BookingRead:
         self.need_id = need_id
         self.matches = matches
         self.started = time.monotonic()
+        self.checked_at = self.started
         now = datetime.now(timezone.utc)
         self.sent_at = now.replace(microsecond=now.microsecond // 1000 * 1000)
+        self.query_id: str | None = None
         self.ready = asyncio.Event()
         self.reply: Message | None = None
         self.ttl = ttl
@@ -2705,6 +2904,7 @@ class _BookingWork:
         self.message = message
         self.reads: dict[str, _BookingRead] = {}
         self.waiting: set[_BookingRead] = set()
+        self.accepted: list[Message] = []
         self.started = time.monotonic()
 
 
@@ -2712,6 +2912,7 @@ _BOOKING_TURN: ContextVar[bool] = ContextVar("booking_turn", default=False)
 _BOOKING_WORK: ContextVar[_BookingWork | None] = ContextVar("booking_work", default=None)
 _BOOKING_READS: OrderedDict[tuple[str, str, str | None], _BookingRead] = OrderedDict()
 _BOOKING_INFLIGHT: dict[tuple[str, str | None], set[_BookingRead]] = {}
+_BOOKING_RECONCILING: dict[tuple[str, str], asyncio.Future[None]] = {}
 _BOOKING_DEFERRED: dict[tuple[str, str], _BookingWork] = {}
 _BOOKING_PUSH_IDS: OrderedDict[tuple[str, str], None] = OrderedDict()
 _BOOKING_RECOVERED: set[str] = set()
@@ -2770,19 +2971,85 @@ async def _booking_read(
                     read.sent_at = sent_at
             _register_booking_read(key, read)
             work.reads[request] = read
-            if previous is None and not await _say(city, LEDGER, request):
-                read.ready.set()
-                _clear_booking_read(city.agent_id, read)
+            if previous is not None:
+                read.query_id = previous.msg_id
+            else:
+                try:
+                    read.query_id = await _post(city, LEDGER, request)
+                except CapError:
+                    read.ready.set()
+                    _clear_booking_read(city.agent_id, read)
         work.reads[request] = read
     if not read.ready.is_set():
         try:
             await asyncio.wait_for(read.ready.wait(), timeout=_BOOKING_PUSH_WAIT)
         except TimeoutError:
+            if read.need_id:
+                await _reconcile_booking_reads(city, read.need_id)
+        if not read.ready.is_set():
             work.waiting.add(read)
     return read.reply
 
 
-def _publish_booking_reply(agent: str, message: Message) -> bool:
+async def _reconcile_booking_reads(city: City, need_id: str, *, retry: bool = True) -> None:
+    """Share the scoped history lookup across reads waiting on the same case."""
+    origin = (city.agent_id, need_id)
+    pending = _BOOKING_RECONCILING.get(origin)
+    if pending is not None:
+        await asyncio.shield(pending)
+        return
+    done = asyncio.get_running_loop().create_future()
+    _BOOKING_RECONCILING[origin] = done
+    try:
+        async with asyncio.timeout(_BOOKING_HISTORY_WAIT):
+            for delay in ((0, _BOOKING_HISTORY_RETRY) if retry else (0,)):
+                if delay:
+                    await asyncio.sleep(delay)
+                reads = _BOOKING_INFLIGHT.get(origin)
+                if not reads:
+                    return
+                now = time.monotonic()
+                for read in reads:
+                    read.checked_at = now
+                try:
+                    rows = await city.history(need_id=need_id)
+                except Exception as exc:
+                    _LOG.debug("care.booking.history_unavailable: %s", type(exc).__name__)
+                    continue
+                seen_queries: set[str] = set()
+                for row in rows:
+                    if row.sender == city.agent_id and row.recipient == LEDGER:
+                        seen_queries.add(row.msg_id)
+                    elif row.sender == LEDGER:
+                        _publish_booking_reply(city.agent_id, row, after_queries=seen_queries)
+                if not _BOOKING_INFLIGHT.get(origin):
+                    return
+    except TimeoutError:
+        pass
+    finally:
+        del _BOOKING_RECONCILING[origin]
+        done.set_result(None)
+
+
+async def _recheck_pending_booking_history(city: City) -> None:
+    """Revisit one older mailbox when a later turn runs, even without a Ledger push."""
+    if not _BOOKING_DEFERRED:
+        return
+    now = time.monotonic()
+    oldest = min((
+        (read.checked_at, need_id)
+        for (agent, need_id), reads in _BOOKING_INFLIGHT.items()
+        if agent == city.agent_id and need_id is not None and (agent, need_id) not in _BOOKING_RECONCILING
+        for read in reads
+        if now - read.checked_at >= _BOOKING_HISTORY_RECHECK and now - read.started < _BOOKING_REPLY_WINDOW
+    ), default=None)
+    if oldest is not None:
+        await _reconcile_booking_reads(city, oldest[1], retry=False)
+
+
+def _publish_booking_reply(
+    agent: str, message: Message, *, after_queries: set[str] | None = None,
+) -> bool:
     identity = (agent, message.msg_id)
     if identity in _BOOKING_PUSH_IDS:
         return True
@@ -2790,6 +3057,7 @@ def _publish_booking_reply(agent: str, message: Message) -> bool:
     candidates = [
         read for read in _BOOKING_INFLIGHT.get((agent, message.need_id), ())
         if not read.ready.is_set() and message.recipient in {"", agent}
+        and (after_queries is None or read.query_id in after_queries)
         and (sent is None or sent >= read.sent_at) and read.matches(message)
     ]
     if len(candidates) != 1:
@@ -2810,15 +3078,17 @@ def _remember_booking_reply(identity: tuple[str, str]) -> None:
 
 
 async def _resume_bookings(agent: str) -> None:
-    ready = []
-    now = time.monotonic()
-    for key, work in list(_BOOKING_DEFERRED.items()):
-        if now - work.started >= _BOOKING_REPLY_WINDOW:
-            del _BOOKING_DEFERRED[key]
-        elif key[0] == agent and all(read.ready.is_set() for read in work.waiting):
-            del _BOOKING_DEFERRED[key]
-            ready.append(_advance(work.city, work.message, fixed=None, work=work))
-    if ready:
+    while True:
+        ready = []
+        now = time.monotonic()
+        for key, work in list(_BOOKING_DEFERRED.items()):
+            if now - work.started >= _BOOKING_REPLY_WINDOW:
+                del _BOOKING_DEFERRED[key]
+            elif key[0] == agent and all(read.ready.is_set() for read in work.waiting):
+                del _BOOKING_DEFERRED[key]
+                ready.append(_advance(work.city, work.message, fixed=None, work=work))
+        if not ready:
+            return
         results = await asyncio.gather(*ready, return_exceptions=True)
         for result in results:
             if isinstance(result, BaseException):
@@ -2917,20 +3187,23 @@ def _restore_shared_reads(agent: str, chat: list[Message]) -> None:
             matches = partial(_world_page_reply, procedure=spec["procedure"], page=int(page), day=spec.get("day"))
         else:
             continue
-        read = _BookingRead(query.need_id, matches, ttl=3)
+        ttl = _AGENDA_SAMPLE_TTL if request == "agenda" else 3
+        read = _BookingRead(query.need_id, matches, ttl=ttl)
+        read.query_id = query.msg_id
         sent_at = _when(query.sent_at)
         if sent_at is not None:
             read.sent_at = sent_at
         read.reply = next((row for row in chat[index + 1:] if matches(row) and _is_later(query, row)), None)
         if read.reply is not None:
-            read.valid_until = time.monotonic() + 3
+            read.valid_until = time.monotonic() + ttl
             read.ready.set()
             _remember_booking_reply((agent, read.reply.msg_id))
         _register_booking_read(key, read)
 
 
 def _valid_token(value: object) -> bool:
-    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_:.-]{1,150}", value) is not None
+    # The SDK accepts namespaced IDs such as citizen:local/dev and agent:local/peer.
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_:./-]{1,150}", value) is not None
 
 
 # --- MACH-1.3 ring protocol (shared between teams; unknown tokens are ignored by 1.2 peers) -----
@@ -3219,6 +3492,8 @@ async def _cross_asst_search(
     offer_trigger: str = "",
     priority_deadline: datetime | None = None,
     unavailable: set[str] | None = None,
+    available_days: set[str] | None = None,
+    time_windows: list[tuple[set[str] | None, int, int]] | None = None,
 ) -> bool:
     agent = city.agent_id
     if not message.need_id:
@@ -3228,7 +3503,7 @@ async def _cross_asst_search(
     )
     request_id = f"search-{digest.hexdigest()[:20]}"
     lang, _ = _doctor_language(chat)
-    lead = (_MIN_LEAD_URGENT if priority == "U" else _REBOOK_LEAD) if search_cycle else timedelta()
+    lead = _REBOOK_LEAD if search_cycle and priority != "U" else _FACILITY_CONFIRM_LEAD
     wheelchair = _wheelchair_requested(chat)
     gender, days = _gender(chat), _days(chat)
     service = _FACILITY_SERVICES[procedure]
@@ -3266,6 +3541,7 @@ async def _cross_asst_search(
                 facilities=_world_facilities(rows), wheelchair=wheelchair, deadline=priority_deadline, min_lead=lead,
             )
             if slot["slot_id"] not in taken and slot["facility"] not in (unavailable or ())
+            and _within_booking_schedule(slot, available_days, time_windows or [])
         ]
 
     while time.monotonic() < deadline:
@@ -3311,7 +3587,7 @@ async def _cross_asst_search(
         doctors = _world_doctors(chat)
         usable = usable_slots(chat, responses)
         verified = [slot for slot in usable if slot.get("language_unverified") != "true"]
-        batch = _diverse_offers(verified if lang else usable, gender=gender, days=days, doctors=doctors)
+        batch = _diverse_offers(verified if lang else usable, gender=gender, days=days, doctors=doctors, for_citizen=True)
         if verified or not more:
             break
     if not batch:
@@ -3341,7 +3617,8 @@ async def _availability(
         _ledger_data(
             city, message.need_id, chat, "agenda",
             lambda row: row.sender == LEDGER and first_word(row.text) == "agenda",
-            ttl=3, refresh=refresh,
+            ttl=_AGENDA_SAMPLE_TTL if _BOOKING_WORK.get() is not None else 3,
+            refresh=refresh,
         ),
         _availability_page(city, message, chat, procedure, 1, refresh=refresh),
     )
@@ -3594,6 +3871,14 @@ async def _desk(
     if message.sender == city.agent_id:
         return
     act = understood(message).type
+    if fixed is None:
+        if _withdraws_booking(message):
+            await _withdraw_booking(city, message, chat)
+            return
+        if _booking_withdrawn(city, chat) and not (
+            act == "booking.receipt" and message.sender.startswith("agent:")
+        ):
+            return
     if act == "confirm" and message.sender.startswith("citizen:"):
         await _on_confirm(city, message, chat, hold_self=hold_self, fixed=fixed)
         return
@@ -3623,6 +3908,7 @@ async def _advance(
     fixed: str | None,
     chat: list[Message] | None = None,
     work: _BookingWork | None = None,
+    accepted: tuple[Message, ...] = (),
 ) -> None:
     need_key = message.need_id or message.msg_id
     key = (city.agent_id, need_key)
@@ -3633,8 +3919,11 @@ async def _advance(
         if work is None and _BOOKING_TURN.get() and message.need_id:
             work = saved or _BookingWork(city, message)
             work.city, work.message = city, message
+        if work is not None and accepted:
+            work.accepted = _merge_history(work.accepted, accepted)
         try:
             fresh = await _case_history(city, message) if chat is None else chat
+            fresh = _merge_history(fresh, work.accepted if work is not None else accepted)
         except Exception:
             if work is not None and work.waiting:
                 # A redelivered push can retry the scoped read without losing
@@ -3672,6 +3961,8 @@ async def _advance_alone(
     doctor_language, ambiguous_language = _doctor_language(chat)
     _learn_language_refusals(chat, agent, citizen, doctor_language)
     sent = _sent(key)
+    if fixed is None and _booking_withdrawn(city, chat):
+        return
     groups = _offer_groups(chat, agent, citizen)
     visible_triggers = {trigger for row in groups if (trigger := fields_of(row.text).get("offer_trigger"))}
     offered_before = _offered(chat, agent)
@@ -3681,7 +3972,7 @@ async def _advance_alone(
     in_flight_slots = {slot for slots in sent.groups.values() for slot in slots}
     rounds = len(groups) + len(sent.groups)
     alternative, trigger_index, is_facility_cancel = _pending_alternative(
-        chat, agent, citizen, groups, visible_triggers | sent.groups.keys()
+        chat, agent, citizen, groups, visible_triggers | sent.groups.keys(), keep_other_offers=fixed is None,
     )
     if is_facility_cancel:
         taken = _rejected_slots(chat, agent, citizen) | in_flight_slots
@@ -3715,6 +4006,15 @@ async def _advance_alone(
             replay = True
             taken = _rejected_slots(chat, agent, citizen) | in_flight_slots
     if rounds and not alternative:
+        if (
+            fixed is None and groups and message.sender == citizen and understood(message).type == "cancel"
+            and _declined_offer_ids(message, _offer_options(groups[-1].text))
+        ):
+            note = (
+                "I’ve set that time aside. You can still choose any of the other available options."
+                if english else "Ho scartato quell’orario. Può ancora scegliere una delle altre proposte disponibili."
+            )
+            await _booking_notice(city, chat, citizen, note)
         return
     if alternative in visible_triggers or alternative in sent.groups:
         return
@@ -3728,11 +4028,46 @@ async def _advance_alone(
     is_renewal = bool(number and earlier_numbers and number not in earlier_numbers)
     if is_renewal:
         taken = _rejected_slots(chat, agent, citizen) | in_flight_slots
-    if rounds >= MAX_OFFER_ROUNDS and not (is_facility_cancel or replay or is_renewal):
+    all_declined = bool(
+        fixed is None and groups and alternative == _trigger("group_cancel", groups[-1].msg_id)
+    )
+    if rounds >= MAX_OFFER_ROUNDS and not (is_facility_cancel or replay or is_renewal or all_declined):
         await _offer_outcome(city, chat, citizen, limit=True)
         return
     offer_trigger = alternative or _trigger("initial", key)
     replacing = bool(alternative)
+    pref_days = _days(chat)
+    time_windows = _booking_windows(chat) if fixed is None else []
+    pressed_for_time = fixed is None and any(
+        row.sender == citizen and row.recipient == agent and _LIMITED_TIME.search(row.text) for row in chat
+    )
+    question = next((
+        row for row in reversed(chat)
+        if row.sender == agent and row.recipient == citizen and first_word(row.text) == "data.request"
+        and "time_windows" in fields_of(row.text).get("fields", "").split(",")
+    ), None)
+    available_days = pref_days if (time_windows or pressed_for_time or question is not None or all_declined) else None
+    if (all_declined or (not rounds and pressed_for_time)) and not (pref_days or time_windows):
+        if question is None:
+            note = (
+                "Which days and time windows work best for your visit?"
+                if english else "Quali giorni e fasce orarie le sono più comodi per la visita?"
+            )
+            fields = "days,time_windows"
+            if number is None:
+                fields += ",prescription_number"
+                note += " Please also include your prescription number." if english else " Mi indica anche il numero della ricetta?"
+            await _say(city, citizen, f"data.request purpose=booking fields={fields} {note}",
+                       delivery_key="booking.availability")
+            return
+        before_question = chat[:chat.index(question)]
+        previous = {row.text for row in before_question if row.sender == citizen}
+        if not any(
+            row.sender == citizen and row.recipient == agent and row.text not in previous
+            and understood(row).type in {"need.request", "data.response"}
+            for row in chat[chat.index(question) + 1:]
+        ):
+            return
     if ambiguous_language:
         if not _we(chat, agent, "purpose=doctor_language", to=citizen, word="data.request"):
             fields = "doctor_lang"
@@ -3761,10 +4096,6 @@ async def _advance_alone(
         and first_word(row.text) == "world" and fields_of(row.text).get("page") == "1"
         for row in chat[trigger_index + 1:]
     )
-    first_agenda = next((
-        at for row in chat if row.sender == LEDGER and first_word(row.text) == "agenda"
-        if (at := _when(fields_of(row.text).get("agenda_now", ""))) is not None
-    ), None)
     procedure = fixed
     priority = None
     schedule_procedure = None
@@ -3854,12 +4185,11 @@ async def _advance_alone(
         if (at := _when(fields_of(group.text.splitlines()[0]).get("booking_deadline", ""))) is not None
     ), None)
     if deadline is None:
-        anchor = now if is_renewal else (first_agenda or now)
+        anchor = _booking_window_start(chat, agent, citizen, now, renewed_number=number if is_renewal else None)
         deadline = _priority_deadline(anchor, priority)
 
     gender = _gender(chat)
-    pref_days = _days(chat)
-    lead = (_MIN_LEAD_URGENT if priority == "U" else _REBOOK_LEAD) if replacing else timedelta()
+    lead = _REBOOK_LEAD if replacing and priority != "U" else _FACILITY_CONFIRM_LEAD
     own_facility = agent if fixed == "CONS-GIN" else None
 
     chosen: list[dict[str, str]] = []
@@ -3906,6 +4236,7 @@ async def _advance_alone(
                 deadline=deadline, min_lead=lead,
             )
             if slot["slot_id"] not in taken and slot["facility"] not in unavailable
+            and _within_booking_schedule(slot, available_days, time_windows)
         ]
         if is_facility_cancel:
             # Prefer brand-new slots first, keeping still-free slots from the disrupted group as backup.
@@ -3917,8 +4248,10 @@ async def _advance_alone(
             )
         ]
         verified = [slot for slot in chosen if slot.get("language_unverified") != "true"]
-        batch = _diverse_offers(fully_matched or (verified if doctor_language else chosen),
-                                gender=gender, days=pref_days, doctors=doctors)
+        batch = _diverse_offers(
+            fully_matched or (verified if doctor_language else chosen),
+            gender=gender, days=pref_days, doctors=doctors, for_citizen=True,
+        )
         has_days = len({_slot_day(slot) for slot in batch}) >= 2 or (pref_days and len(pref_days) == 1)
         has_doctors = len({slot["doctor_id"] for slot in batch}) >= 2
         if scoped or (len(fully_matched) >= _OFFER_LIMIT and has_days and has_doctors):
@@ -3929,7 +4262,7 @@ async def _advance_alone(
         chat = _merge_history(chat, replies)
 
     work = _BOOKING_WORK.get()
-    if work is not None and work.waiting:
+    if work is not None and work.waiting and not any(slot.get("near_lead") != "true" for slot in fully_matched):
         return
     local_compatible = any(slot.get("language_unverified") != "true" for slot in chosen)
     declined_cross_asst = _we(chat, agent, "reason=consent_declined", to=citizen, word="cancel")
@@ -3938,7 +4271,7 @@ async def _advance_alone(
         now=now, taken=taken, citizen=citizen, sent=sent,
         search_cycle=alternative,
         offer_trigger=offer_trigger, priority_deadline=deadline,
-        unavailable=unavailable,
+        unavailable=unavailable, available_days=available_days, time_windows=time_windows,
     ):
         return
     if batch:
@@ -3949,7 +4282,11 @@ async def _advance_alone(
                 return
         else:
             now = _agenda_now(chat) or now
-            batch = [slot for slot in batch if _when(slot.get("at") or slot["agenda_date"]) > now]
+            batch = [
+                slot for slot in batch
+                if (at := _when(slot.get("at") or slot["agenda_date"])) is not None
+                and min(at, _when(slot.get("expiry", "")) or at) > now
+            ]
         text_out = _combined_offer_message(
             batch, number, priority, english=english, alternate_days_or_doctor=not fully_matched,
             addresses=addresses,
@@ -3963,7 +4300,7 @@ async def _advance_alone(
         and "relaxed=true" in row.text.split()
         for row in chat
     )
-    if fixed is None and priority in _DEADLINE_DAYS and not already_relaxed:
+    if fixed is None and priority in {"U", "B", "D"} and not already_relaxed:
         if scoped and deadline is not None:
             after_window = _after_agenda_days(_agenda_local(max(now, deadline)), 1).date().isoformat()
             later = await _world_days(city, message, chat, procedure, [after_window], refresh=refresh)
@@ -3981,6 +4318,7 @@ async def _advance_alone(
             )
             if slot["slot_id"] not in taken and slot["facility"] not in unavailable
             and slot.get("language_unverified") != "true"
+            and _within_booking_schedule(slot, available_days, time_windows)
         ][:2]
         if relaxed:
             addresses = await _facility_addresses(city, {slot["facility"] for slot in relaxed}, procedure)
@@ -3996,7 +4334,8 @@ async def _advance_alone(
             if await _send_offer_group(city, citizen, text_out, sent, offer_trigger):
                 return
 
-    await _offer_outcome(city, chat, citizen, limit=False)
+    if not sent.withdrawn:
+        await _offer_outcome(city, chat, citizen, limit=False)
 
 
 async def _booking_notice(city: City, chat: list[Message], citizen: str, note: str) -> None:
@@ -4232,6 +4571,7 @@ def _current_offer(chat: list[Message], agent: str, citizen: str, offer_id: str)
                 batch, index = row, position
     if batch is None:
         return {}
+    options = _offer_options(batch.text)
     for row in chat[index + 1:]:
         if not _is_later(batch, row):
             continue
@@ -4239,10 +4579,9 @@ def _current_offer(chat: list[Message], agent: str, citizen: str, offer_id: str)
             if fields_of(row.text).get("offer_id") == offer_id:
                 return {}
         elif row.sender == citizen and row.recipient == agent and understood(row).type == "cancel":
-            cancelled = _citizen_fields(row).get("offer_id")
-            if not cancelled or cancelled == offer_id:
+            if offer_id in _declined_offer_ids(row, options):
                 return {}
-    return next((option for option in _offer_options(batch.text) if option["offer_id"] == offer_id), {})
+    return next((option for option in options if option["offer_id"] == offer_id), {})
 
 
 _CROSS_REFS: OrderedDict[tuple[str, str], tuple[str, str]] = OrderedDict()
@@ -4472,7 +4811,16 @@ async def _on_confirm(
     consent = fields.get("consent_ref")
     from_citizen = message.sender.startswith("citizen:")
     if from_citizen:
-        offer = _current_offer(chat, agent, message.sender, offer_id) if isinstance(offer_id, str) else {}
+        offered_before_selection = [
+            row for row in chat if not (
+                row.sender == agent and row.recipient == message.sender
+                and first_word(row.text) == "offer" and not _is_later(row, message)
+            )
+        ]
+        offer = (
+            _current_offer(offered_before_selection, agent, message.sender, offer_id)
+            if isinstance(offer_id, str) else {}
+        )
         english = _reply_english(chat, message.text)
         if offer.get("waiting_list") == "true":
             note = (
@@ -4490,7 +4838,7 @@ async def _on_confirm(
             await _booking_notice(city, chat, message.sender, note)
             return
         citizen = message.sender
-        groups = _offer_groups(chat, agent, citizen)
+        groups = _offer_groups(offered_before_selection, agent, citizen)
         header = fields_of(groups[-1].text.splitlines()[0]) if groups else {}
         if header.get("relaxed") == "true":
             note = (
@@ -4722,31 +5070,120 @@ async def _on_confirm(
         await _advance(city, message, fixed=fixed)
 
 
+def _receipt_confirmation(
+    chat: list[Message], agent: str, receipt: Message, fields: dict[str, str],
+) -> dict[str, str]:
+    matching = []
+    for row in chat:
+        if row.msg_id == receipt.msg_id:
+            break
+        if (
+            row.sender == agent and row.recipient == receipt.sender
+            and row.need_id == receipt.need_id and first_word(row.text) == "confirm"
+            and _is_later(row, receipt)
+        ):
+            sent = fields_of(row.text)
+            if (not fields.get("offer_id") or fields["offer_id"] == sent.get("offer_id")) and (
+                not fields.get("slot_id") or fields["slot_id"] == sent.get("slot_id")
+            ):
+                matching.append(sent)
+    return matching[-1] if len({sent.get("offer_id") for sent in matching}) == 1 else {}
+
+
+def _booking_withdrawn(city: City, chat: list[Message]) -> bool:
+    inbound = city.inbound
+    if inbound is not None and _sent(inbound.need_id or inbound.msg_id).withdrawn:
+        return True
+    return any(
+        (row.recipient == city.agent_id and _withdraws_booking(row))
+        or (
+            row.sender == city.agent_id and row.recipient.startswith("citizen:")
+            and first_word(row.text) == "case.closed" and fields_of(row.text).get("reason") == "patient_withdrawal"
+        )
+        for row in chat
+    )
+
+
+async def _ask_facility_to_cancel(
+    city: City, chat: list[Message], receipt: Message, match: dict[str, str],
+) -> bool:
+    booking_id = fields_of(receipt.text).get("booking_id")
+    if not _valid_token(booking_id):
+        return False
+    token = f"booking_id={booking_id}"
+    if _we(chat, city.agent_id, token, to=receipt.sender, word="cancel"):
+        return True
+    offer_id = match.get("offer_id")
+    link = f" offer_id={offer_id}" if _valid_token(offer_id) else ""
+    return await _say(
+        city, receipt.sender, f"cancel {token}{link} reason=patient_withdrawal",
+        delivery_key=f"withdraw-booking:{booking_id}",
+    )
+
+
+async def _withdraw_booking(city: City, message: Message, chat: list[Message]) -> None:
+    citizen, agent = message.sender, city.agent_id
+    key = message.need_id or message.msg_id
+    _sent(key).withdrawn = True
+    _BOOKING_DEFERRED.pop((agent, key), None)
+    if _we(chat, agent, "reason=patient_withdrawal", to=citizen, word="case.closed"):
+        return
+    english = _reply_english(chat, message.text)
+    note = "I have closed your request." if english else "Ho chiuso la sua richiesta."
+    requested_booking = _citizen_fields(message).get("booking_id")
+    for receipt in reversed(chat):
+        if (
+            receipt.recipient != agent or not receipt.sender.startswith("agent:")
+            or receipt.need_id != message.need_id or first_word(receipt.text) != "booking.receipt"
+        ):
+            continue
+        fields = fields_of(receipt.text)
+        booking_id = fields.get("booking_id")
+        match = _receipt_confirmation(chat, agent, receipt, fields)
+        if (
+            not booking_id or (requested_booking and booking_id != requested_booking)
+            or not fields.get("ledger_ref") or match.get("citizen") != citizen
+        ):
+            continue
+        if _we(chat, receipt.sender, f"booking_id={booking_id}", to=agent, word="cancel"):
+            continue
+        if await _ask_facility_to_cancel(city, chat, receipt, match):
+            note += (
+                " I’ve asked the facility to cancel the appointment."
+                if english else " Ho chiesto alla struttura di annullare l’appuntamento."
+            )
+        else:
+            note += (
+                " I couldn’t send the cancellation to the facility."
+                if english else " Non ho potuto inoltrare l’annullamento alla struttura."
+            )
+        break
+    await _say(city, citizen, f"case.closed reason=patient_withdrawal {note}", status="closed")
+
+
 async def _forward_receipt(city: City, message: Message, chat: list[Message]) -> None:
     fields = fields_of(message.text)
     booking_id = fields.get("booking_id", "")
     ledger_ref = fields.get("ledger_ref", "")
+    if not booking_id or not ledger_ref or not message.need_id:
+        return
+    agent = city.agent_id
+    match = _receipt_confirmation(chat, agent, message, fields)
+    if not match:
+        chat = await _until(
+            city, message.need_id, chat, lambda rows: bool(_receipt_confirmation(rows, agent, message, fields)),
+            accept=lambda row: row.sender == agent and row.recipient == message.sender
+            and first_word(row.text) == "confirm",
+            timeout=_BOOKING_HISTORY_WAIT,
+        )
+        match = _receipt_confirmation(chat, agent, message, fields)
     citizen = _citizen(chat)
-    if not booking_id or not ledger_ref or not citizen:
+    if not match or not citizen:
         return
-    confirmations = []
-    for row in chat:
-        if row.msg_id == message.msg_id:
-            break
-        if (
-            row.sender == city.agent_id and row.recipient == message.sender
-            and row.need_id == message.need_id and message.need_id and first_word(row.text) == "confirm"
-            and _is_later(row, message)
-        ):
-            confirmations.append(fields_of(row.text))
-    matching = [
-        sent for sent in confirmations
-        if (not fields.get("offer_id") or fields["offer_id"] == sent.get("offer_id"))
-        and (not fields.get("slot_id") or fields["slot_id"] == sent.get("slot_id"))
-    ]
-    if len({sent.get("offer_id") for sent in matching}) != 1:
+    if _booking_withdrawn(city, chat):
+        if match.get("citizen") == citizen:
+            await _ask_facility_to_cancel(city, chat, message, match)
         return
-    match = matching[-1]
     local_offer_id = match.get("local_offer_id") or match.get("offer_id", "")
     if local_offer_id and _we(chat, city.agent_id, f"offer_id={local_offer_id}", to=citizen, word="cancel"):
         # Stale receipt for an offer we already cancelled and replaced: never forward it.
@@ -4757,7 +5194,7 @@ async def _forward_receipt(city: City, message: Message, chat: list[Message]) ->
     offer = _our_offer(chat, city.agent_id, local_offer_id)
     offer.setdefault("facility", message.sender)
     text = await _receipt_text(city, booking_id, ledger_ref, offer, english=_reply_english(chat))
-    await _say(city, citizen, text)
+    await _say(city, citizen, text, delivery_key=f"booking.receipt:{booking_id}")
 
 
 async def _partner_cancel(
@@ -4807,6 +5244,7 @@ async def _partner_cancel(
         _invalidate(_ledger_cache_key(city, "rules"))
         if os.environ.get("CITY_ENV") == "cloud":
             await _maybe_refresh_rules(city, message, force=True)
+    accepted: list[Message] = []
     if (
         offer_id
         and citizen
@@ -4830,8 +5268,13 @@ async def _partner_cancel(
                 else "Lo slot selezionato non è più disponibile; le propongo subito un'alternativa."
             )
         booking = f" booking_id={booking_id}" if booking_id else ""
-        await _say(city, citizen, f"cancel offer_id={offer_id}{booking} reason={cancel_reason} {note}")
-    await _advance(city, message, fixed=fixed)
+        token = _WAIT_SEND.set((city, accepted))
+        try:
+            await _say(city, citizen, f"cancel offer_id={offer_id}{booking} reason={cancel_reason} {note}")
+        finally:
+            _WAIT_SEND.reset(token)
+    # Relay can acknowledge the cancellation before it is present in history.
+    await _advance(city, message, fixed=fixed, accepted=tuple(accepted))
 
 
 # --- facility ----------------------------------------------------------------------------------
@@ -4845,6 +5288,8 @@ def _facility_turn(message: Message) -> bool:
         return True
     if understood(message).type == "checkin" and message.sender.startswith("citizen:"):
         return True
+    if head == "cancel" and message.sender.startswith("agent:"):
+        return fields_of(message.text).get("reason") == "patient_withdrawal"
     return understood(message).type == "confirm" and (
         message.sender.startswith("agent:") or message.sender.startswith("citizen:")
     )
@@ -4901,6 +5346,34 @@ async def _respond_to_partner(city: City, message: Message, procedure: str) -> N
         _PARTNER_ANSWERS.discard(key)
 
 
+async def _cancel_facility_booking(city: City, message: Message, chat: list[Message]) -> None:
+    booking_id = fields_of(message.text).get("booking_id")
+    if not message.need_id or not _valid_token(booking_id):
+        return
+    agent = city.agent_id
+    receipt = next((
+        fields for row in reversed(chat)
+        if row.need_id == message.need_id and row.sender == agent and row.recipient == message.sender
+        and first_word(row.text) == "booking.receipt" and _is_later(row, message)
+        and (fields := fields_of(row.text)).get("booking_id") == booking_id
+        and fields.get("ledger_ref")
+    ), None)
+    if receipt is None:
+        return
+    committed = next((
+        row for row in reversed(chat)
+        if row.need_id == message.need_id and row.sender == LEDGER and first_word(row.text) == "committed"
+        and (fields := fields_of(row.text)).get("booking_id") == booking_id
+        and fields.get("ledger_ref") == receipt["ledger_ref"]
+    ), None)
+    hold_id = _committed_hold(chat, agent, committed) if committed is not None else ""
+    if not _valid_token(hold_id):
+        return
+    token = f"hold_id={hold_id}"
+    if not _we(chat, agent, token, to=LEDGER, word="cancel"):
+        await _say(city, LEDGER, f"cancel {token}", delivery_key=f"cancel-hold:{hold_id}")
+
+
 async def _facility(
     city: City,
     message: Message,
@@ -4925,6 +5398,9 @@ async def _facility(
     elif message.sender.startswith("agent:") and head == "need.request":
         procedure = "CONS-GIN" if hold_self else "VIS-CARD" if reports else "VIS-FIS"
         await _respond_to_partner(city, message, procedure)
+    elif message.sender.startswith("agent:") and head == "cancel":
+        if fields_of(message.text).get("reason") == "patient_withdrawal":
+            await _cancel_facility_booking(city, message, chat)
     elif message.sender.startswith("citizen:") and await _facility_consent(city, message, chat, hold_self):
         return
     elif understood(message).type == "checkin" and message.sender.startswith("citizen:"):

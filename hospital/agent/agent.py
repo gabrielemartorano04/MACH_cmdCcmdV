@@ -2930,7 +2930,8 @@ def _restore_shared_reads(agent: str, chat: list[Message]) -> None:
 
 
 def _valid_token(value: object) -> bool:
-    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_:.-]{1,150}", value) is not None
+    # The SDK accepts namespaced IDs such as citizen:local/dev and agent:local/peer.
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_:./-]{1,150}", value) is not None
 
 
 # --- MACH-1.3 ring protocol (shared between teams; unknown tokens are ignored by 1.2 peers) -----
@@ -4845,6 +4846,8 @@ def _facility_turn(message: Message) -> bool:
         return True
     if understood(message).type == "checkin" and message.sender.startswith("citizen:"):
         return True
+    if head == "cancel" and message.sender.startswith("agent:"):
+        return fields_of(message.text).get("reason") == "patient_withdrawal"
     return understood(message).type == "confirm" and (
         message.sender.startswith("agent:") or message.sender.startswith("citizen:")
     )
@@ -4901,6 +4904,34 @@ async def _respond_to_partner(city: City, message: Message, procedure: str) -> N
         _PARTNER_ANSWERS.discard(key)
 
 
+async def _cancel_facility_booking(city: City, message: Message, chat: list[Message]) -> None:
+    booking_id = fields_of(message.text).get("booking_id")
+    if not message.need_id or not _valid_token(booking_id):
+        return
+    agent = city.agent_id
+    receipt = next((
+        fields for row in reversed(chat)
+        if row.need_id == message.need_id and row.sender == agent and row.recipient == message.sender
+        and first_word(row.text) == "booking.receipt" and _is_later(row, message)
+        and (fields := fields_of(row.text)).get("booking_id") == booking_id
+        and fields.get("ledger_ref")
+    ), None)
+    if receipt is None:
+        return
+    committed = next((
+        row for row in reversed(chat)
+        if row.need_id == message.need_id and row.sender == LEDGER and first_word(row.text) == "committed"
+        and (fields := fields_of(row.text)).get("booking_id") == booking_id
+        and fields.get("ledger_ref") == receipt["ledger_ref"]
+    ), None)
+    hold_id = _committed_hold(chat, agent, committed) if committed is not None else ""
+    if not _valid_token(hold_id):
+        return
+    token = f"hold_id={hold_id}"
+    if not _we(chat, agent, token, to=LEDGER, word="cancel"):
+        await _say(city, LEDGER, f"cancel {token}", delivery_key=f"cancel-hold:{hold_id}")
+
+
 async def _facility(
     city: City,
     message: Message,
@@ -4925,6 +4956,9 @@ async def _facility(
     elif message.sender.startswith("agent:") and head == "need.request":
         procedure = "CONS-GIN" if hold_self else "VIS-CARD" if reports else "VIS-FIS"
         await _respond_to_partner(city, message, procedure)
+    elif message.sender.startswith("agent:") and head == "cancel":
+        if fields_of(message.text).get("reason") == "patient_withdrawal":
+            await _cancel_facility_booking(city, message, chat)
     elif message.sender.startswith("citizen:") and await _facility_consent(city, message, chat, hold_self):
         return
     elif understood(message).type == "checkin" and message.sender.startswith("citizen:"):
