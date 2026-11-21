@@ -1371,7 +1371,7 @@ async def _desk(
     hold_self: bool,
     fixed: str | None,
 ) -> None:
-    if message.sender == city.agent_id:
+    if message.sender == city.agent_id or await _confirmed_red_flag(city, message, chat):
         return
     act = understood(message).type
     if fixed is None:
@@ -1504,7 +1504,27 @@ async def _advance_alone(
             if facility:
                 unavailable.add(facility)
     confirmed, cancelled = _booking_slots(chat, agent, citizen)
+    intent = await _citizen_intent(city, message) if message.sender == citizen else None
+    if await _reply_to_common_intent(city, message, chat, intent):
+        return
+    if intent in {"RECEIPT", "CHECKIN"}:
+        receipt = _current_citizen_receipt(city, message, chat)
+        if receipt is not None:
+            await _say(city, citizen, receipt.text, delivery_key=f"receipt-reminder:{message.msg_id}")
+        else:
+            note = (
+                "I don't have a confirmed receipt for this request yet."
+                if english else "Per questa richiesta non ho ancora una ricevuta di prenotazione confermata."
+            )
+            await _booking_notice(city, chat, citizen, note)
+        return
     if confirmed - cancelled:
+        if intent in {"NONE", "ALTERNATIVE", "BOOKING"}:
+            note = (
+                "There is already a booking for this request. Do you need its receipt or help with the appointment?"
+                if english else "C'è già una prenotazione per questa richiesta. Le serve la ricevuta o assistenza con l'appuntamento?"
+            )
+            await _booking_notice(city, chat, citizen, note)
         return
     replay = False
     if groups and not alternative and message.sender == citizen and understood(message).type == "need.request":
@@ -1518,25 +1538,13 @@ async def _advance_alone(
             alternative = _trigger("replay", message.msg_id)
             replay = True
             taken = _rejected_slots(chat, agent, citizen) | in_flight_slots
-    if groups and not alternative and message.sender == citizen and message in chat:
-        last_group = groups[-1]
-        if (
-            chat.index(message) > chat.index(last_group)
-            and understood(message).type == "need.request"
-            and not fields_of(message.text)
+        elif (
+            intent == "ALTERNATIVE" and message in chat
+            and chat.index(message) > chat.index(last_group)
             and (trigger := _trigger("citizen", message.msg_id)) not in visible_triggers
             and trigger not in sent.groups
         ):
-            intent = await _classify_text(
-                city, message, "booking-options",
-                "A patient in a booking conversation already has appointment options. "
-                "Return ALTERNATIVE only if the message unambiguously asks to see more appointments. "
-                "Return NONE for acceptance, cancellation, consent, greetings, medical requests, "
-                "questions, or anything ambiguous.",
-                {"ALTERNATIVE", "NONE"},
-            )
-            if intent == "ALTERNATIVE":
-                alternative, trigger_index = trigger, chat.index(message)
+            alternative, trigger_index = trigger, chat.index(message)
     if rounds and not alternative:
         if (
             groups and message.sender == citizen and understood(message).type == "cancel"
@@ -1545,6 +1553,12 @@ async def _advance_alone(
             note = (
                 "I’ve set that time aside. You can still choose any of the other available options."
                 if english else "Ho scartato quell’orario. Può ancora scegliere una delle altre proposte disponibili."
+            )
+            await _booking_notice(city, chat, citizen, note)
+        elif intent in {"NONE", "BOOKING"}:
+            note = (
+                "Would you like more appointment options or help with one of the times I offered?"
+                if english else "Vuole vedere altri appuntamenti o le serve aiuto con uno degli orari proposti?"
             )
             await _booking_notice(city, chat, citizen, note)
         return
@@ -1957,6 +1971,32 @@ async def _advance_alone(
 
     if not sent.withdrawn:
         await _offer_outcome(city, chat, citizen, limit=False)
+
+
+def _current_citizen_receipt(city: City, message: Message, chat: list[Message]) -> Message | None:
+    """Use a receipt already sent to this citizen, unless its booking was then cancelled."""
+    agent, citizen = city.agent_id, message.sender
+    for index in range(len(chat) - 1, -1, -1):
+        row = chat[index]
+        if (
+            row.sender != agent or row.recipient != citizen or row.need_id != message.need_id
+            or first_word(row.text) != "booking.receipt"
+        ):
+            continue
+        fields = fields_of(row.text)
+        if not fields.get("booking_id") or not fields.get("ledger_ref"):
+            return None
+        for later in chat[index + 1:]:
+            if later.need_id != row.need_id or first_word(later.text) != "cancel":
+                continue
+            if (later.sender == agent and later.recipient == citizen) or (
+                later.sender.startswith("agent:") and later.recipient == agent
+            ):
+                cancelled = fields_of(later.text).get("booking_id")
+                if cancelled is None or cancelled == fields["booking_id"]:
+                    return None
+        return row
+    return None
 
 
 async def _booking_notice(city: City, chat: list[Message], citizen: str, note: str) -> None:

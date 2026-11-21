@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import logging
 import os
-import inspect
 import re
 import time
 from collections import OrderedDict
@@ -157,7 +157,55 @@ async def _send_emergency(city: City, message: Message, chat: list[Message]) -> 
     await _say(city, message.sender, reply, delivery_key="escalate.emergency")
 
 
+_RED_FLAG_QUESTIONS = (
+    "Ha in questo momento dolore al torace, difficoltà a respirare, perdita di coscienza o improvvisa debolezza alle gambe? Può rispondere sì o no.",
+    "Are you currently experiencing chest pain, difficulty breathing, loss of consciousness or sudden leg weakness? Please answer yes or no.",
+)
+
+
+async def _reply_to_common_intent(
+    city: City, message: Message, chat: list[Message], intent: str | None,
+) -> bool:
+    if intent == "EMERGENCY":
+        await _send_emergency(city, message, chat)
+    elif intent == "POSSIBLE_EMERGENCY":
+        question = _RED_FLAG_QUESTIONS[_reply_english(chat, message.text)]
+        if not _exact(chat, city.agent_id, question):
+            await _say(city, message.sender, question, delivery_key="red-flag-question")
+    elif intent == "ADDRESS":
+        street = _own_street(city)
+        english = _reply_english(chat, message.text)
+        note = f"address={street}" if street else (
+            "I don't have a verified address for this service."
+            if english else "Non ho un indirizzo verificato per questo servizio."
+        )
+        await _say(city, message.sender, note, delivery_key=f"address:{message.msg_id}")
+    else:
+        return False
+    return True
+
+
+async def _confirmed_red_flag(city: City, message: Message, chat: list[Message]) -> bool:
+    if not message.sender.startswith("citizen:") or understood(message).type != "need.request":
+        return False
+    if re.fullmatch(
+        r"(?:s[iì](?:[, ]+confermo)?|yes(?:[, ]+i do)?|confermo|i do)[.! ]*",
+        message.text.strip(), re.IGNORECASE,
+    ) is None:
+        return False
+    previous = next((
+        row for row in reversed(chat) if row.msg_id != message.msg_id and row.need_id == message.need_id
+        and {row.sender, row.recipient} == {city.agent_id, message.sender} and _is_later(row, message)
+    ), None)
+    if previous is None or previous.text not in _RED_FLAG_QUESTIONS or previous.sender != city.agent_id:
+        return False
+    await _send_emergency(city, message, chat)
+    return True
+
+
 async def handle(role: str, city: City, message: Message, chat: list[Message]) -> None:
+    if await _confirmed_red_flag(city, message, chat):
+        return
     if role == "gp":
         await _gp(city, message, chat)
     elif role == "hospital":

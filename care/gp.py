@@ -245,19 +245,6 @@ def _replied_after(chat: list[Message], agent: str, message: Message) -> bool:
     return any(row.sender == agent and row.recipient == message.sender for row in chat[idx + 1:])
 
 
-async def _classify_symptom(city: City, message: Message) -> str | None:
-    code = await _classify_text(
-        city, message, "triage",
-        "Classify the current symptom for the city protocol. "
-        "EMERGENCY for present chest pain, breathing difficulty, loss of consciousness, "
-        "or sudden leg weakness. SYM-BACK for back pain, SYM-KNEE for knee pain, "
-        "SYM-PALPITATIONS for palpitations, SYM-FOLLOWUP for cardiac follow-up. "
-        "Respect explicit negation. NONE if unclear.",
-        {"NONE", "EMERGENCY", *_PROTOCOLS},
-    )
-    return None if code == "NONE" else code
-
-
 async def _gp(city: City, message: Message, chat: list[Message]) -> None:
     agent = city.agent_id
     if message.sender == LEDGER:
@@ -370,6 +357,10 @@ async def _gp(city: City, message: Message, chat: list[Message]) -> None:
             await _announce(city, approved, chat, agent)
         return
 
+    intent = await _citizen_intent(city, message)
+    if await _reply_to_common_intent(city, message, chat, intent):
+        return
+
     if explicit_code is None and not unresolved:
         question = _gp_asked_heart(chat, agent, message.sender)
         if question is not None:
@@ -385,12 +376,8 @@ async def _gp(city: City, message: Message, chat: list[Message]) -> None:
             ):
                 return  # a duplicate of the first message: the question is already out
             heart = _heart_answer(message.text)
-            if heart is None:
-                llm_code = await _classify_symptom(city, message)
-                if llm_code == "EMERGENCY":
-                    await _send_emergency(city, message, chat)
-                    return
-                heart = llm_code if llm_code in {"SYM-PALPITATIONS", "SYM-FOLLOWUP"} else None
+            if heart is None and intent in {"SYM-PALPITATIONS", "SYM-FOLLOWUP"}:
+                heart = intent
             # Unclear answer: never ask twice, prescribe as before the question existed.
             code = heart or _match_symptom_text(message.text) or "SYM-PALPITATIONS"
         elif code == "SYM-PALPITATIONS" and _HEART_REQUEST_RE.search(_prose_of(message.text)):
@@ -411,14 +398,8 @@ async def _gp(city: City, message: Message, chat: list[Message]) -> None:
                         code = recovered
                         break
 
-    if code is None or unresolved:
-        llm_code = await _classify_symptom(city, message)
-        if llm_code == "EMERGENCY":
-            await _send_emergency(city, message, chat)
-            return
-        if llm_code is not None:
-            code = code or llm_code
-            unresolved = False
+    if code is None and intent in _PROTOCOLS:
+        code = intent
 
     # A structured need already gives us the protocol input. For free text with an
     # unresolved red-flag hint, ask about that hint before starting routine care.

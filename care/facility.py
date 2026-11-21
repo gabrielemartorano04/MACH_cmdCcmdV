@@ -268,39 +268,70 @@ async def _facility_reminder(city: City, message: Message, chat: list[Message]) 
     """A citizen asks the facility for booking details (e.g. "Which ledger_ref?"): resend booking.receipt."""
     if understood(message).type in {"consent", "checkin", "confirm", "data.response"}:
         return False
+    intent = await _citizen_intent(city, message)
+    if await _reply_to_common_intent(city, message, chat, intent):
+        return True
+    if intent in {None, "NONE"} and re.search(
+        r"\b(?:ledger_ref|booking_id|receipt|ricevuta|riferiment\w*|codice)\b", message.text, re.I,
+    ):
+        intent = "RECEIPT"
     committed = next((
         fields_of(row.text) for row in reversed(chat)
-        if row.sender == LEDGER and first_word(row.text) == "committed"
+        if row.sender == LEDGER and row.recipient == city.agent_id and row.need_id == message.need_id
+        and first_word(row.text) == "committed"
         and fields_of(row.text).get("booking_id") and fields_of(row.text).get("ledger_ref")
     ), None)
-    if committed is None:
-        return False
-    already_checked_in = _we(chat, city.agent_id, f"booking_id={committed['booking_id']}", to=message.sender, word="checkin")
-    asks_receipt = bool(re.search(r"\b(?:ledger_ref|booking_id|receipt|ricevuta|riferiment\w*|codice)\b", message.text, re.I))
-    if not asks_receipt and understood(message).type == "need.request" and not fields_of(message.text):
-        intent = await _classify_text(
-            city, message, "facility-booking",
-            "Classify this message from a patient with an existing facility booking. "
-            "Return RECEIPT for a clear request for their booking reference. "
-            "Return ADDRESS for a clear request for the facility location. "
-            "Return NONE for anything else, including medical requests and changes to the booking.",
-            {"RECEIPT", "ADDRESS", "NONE"},
-        )
-        if intent == "ADDRESS" and (street := _own_street(city)):
-            return await _say(city, message.sender, f"address={street}")
-        asks_receipt = intent == "RECEIPT"
-    if already_checked_in and not asks_receipt:
-        return False
+    if committed and committed.get("hold_id") and _we(
+        chat, city.agent_id, f"hold_id={committed['hold_id']}", to=LEDGER, word="cancel",
+    ):
+        committed = None
     english = _reply_english(chat, message.text)
-    note = (
-        "Here are your booking details again: use them for the check-in when you arrive."
-        if english else "Le riporto i dati della prenotazione: li usi per il check-in quando arriva in struttura."
-    )
-    await _say(
-        city, message.sender,
-        f"booking.receipt booking_id={committed['booking_id']} ledger_ref={committed['ledger_ref']} {note}",
-        delivery_key=f"reminder:{message.msg_id}",
-    )
+    if committed is not None and (
+        intent in {"RECEIPT", "CHECKIN"}
+        or (intent is None and not _we(
+            chat, city.agent_id, f"booking_id={committed['booking_id']}", to=message.sender, word="checkin",
+        ))
+    ):
+        note = (
+            "Here are your booking details again: use them for the check-in when you arrive."
+            if english else "Le riporto i dati della prenotazione: li usi per il check-in quando arriva in struttura."
+        )
+        await _say(
+            city, message.sender,
+            f"booking.receipt booking_id={committed['booking_id']} ledger_ref={committed['ledger_ref']} {note}",
+            delivery_key=f"reminder:{message.msg_id}",
+        )
+        return True
+
+    if intent == "BOOKING":
+        note = (
+            "The Booking Centre can check availability and arrange the visit using your prescription."
+            if english else "Il Centro prenotazioni può verificare la disponibilità e fissare la visita con la sua ricetta."
+        )
+    elif intent in {"RECEIPT", "CHECKIN"}:
+        note = (
+            "I can't see a booking confirmed by this facility for this request. If you already have a receipt, use its booking reference for check-in."
+            if english else "Non vedo una prenotazione confermata da questa struttura per la richiesta. Se ha già la ricevuta, usi il riferimento per il check-in."
+        )
+    elif intent == "REPORT":
+        filed = committed is not None and any(
+            row.sender == LEDGER and row.recipient == city.agent_id and row.need_id == message.need_id
+            and first_word(row.text) == "reported"
+            and fields_of(row.text).get("booking_id") == committed["booking_id"]
+            for row in chat
+        )
+        if english:
+            note = "The report has been filed." if filed else "I can't verify that the report has been filed for this visit yet."
+        else:
+            note = "Il referto è stato archiviato." if filed else "Non posso ancora verificare che il referto di questa visita sia stato archiviato."
+    elif intent == "NONE":
+        note = (
+            "Could you clarify whether you need the facility address, a booking receipt, or help checking in?"
+            if english else "Le serve l'indirizzo della struttura, la ricevuta di prenotazione o aiuto con il check-in?"
+        )
+    else:
+        return False
+    await _say(city, message.sender, note, delivery_key=f"facility-info:{message.msg_id}")
     return True
 
 
