@@ -88,6 +88,77 @@ _PARTNER_RESPONSE_SECONDS = 5
 _DELIVERY_TTL = 600
 _SENT_NEEDS = 4096
 
+# The Ledger grants a slot to one hold only. Offering the same earliest slots to every open case made
+# several citizens confirm the same slot within seconds; all but one got facility_cancelled. A slot
+# offered to an open case is therefore ranked after unclaimed ones for the other cases (soft claim), and
+# a slot a facility could not hold is kept out of every offer for a while (lost).
+_SOFT_CLAIM_SECONDS = 10 * 60
+_CONFIRM_CLAIM_SECONDS = 20 * 60
+_LOST_SLOT_SECONDS = 30 * 60
+_SLOT_CLAIMS: dict[tuple[str, str], tuple[str, float]] = {}  # (agent, slot_id) -> (case, until)
+_LOST_SLOTS: dict[tuple[str, str], float] = {}  # (agent, slot_id) -> until
+
+
+def _claim_slots(agent: str, case: str, slots: set[str] | list[str], seconds: float) -> None:
+    """Record the slots now offered to (or confirmed by) one case, replacing its older claims."""
+    if not case:
+        return
+    until = time.monotonic() + seconds
+    for key, (owner, _) in list(_SLOT_CLAIMS.items()):
+        if key[0] == agent and owner == case:
+            del _SLOT_CLAIMS[key]
+    for slot_id in slots:
+        if slot_id:
+            _SLOT_CLAIMS[(agent, slot_id)] = (case, until)
+
+
+def _claimed_elsewhere(agent: str, case: str) -> set[str]:
+    now = time.monotonic()
+    claimed: set[str] = set()
+    for key, (owner, until) in list(_SLOT_CLAIMS.items()):
+        if until <= now:
+            del _SLOT_CLAIMS[key]
+        elif key[0] == agent and owner != case:
+            claimed.add(key[1])
+    return claimed
+
+
+def _mark_slot_lost(agent: str, slot_id: str) -> None:
+    if slot_id:
+        _LOST_SLOTS[(agent, slot_id)] = time.monotonic() + _LOST_SLOT_SECONDS
+        _SLOT_CLAIMS.pop((agent, slot_id), None)
+
+
+def _lost_slots(agent: str) -> set[str]:
+    now = time.monotonic()
+    lost: set[str] = set()
+    for key, until in list(_LOST_SLOTS.items()):
+        if until <= now:
+            del _LOST_SLOTS[key]
+        elif key[0] == agent:
+            lost.add(key[1])
+    return lost
+
+
+# Our own cancels to the citizen that come from the facility side, where a re-offer from the slot
+# pages already read is safe (the Ledger still refuses a hold on a slot that is gone).
+_FAST_REPLACE_REASONS = {"facility_cancelled", "facility_unavailable", "no_availability"}
+
+
+def _slots_in_hand(chat: list[Message], excluded: set[str]) -> bool:
+    """True when the slot pages already in the case still list a future slot we may offer."""
+    now = _agenda_now(chat)
+    if now is None:
+        return False
+    for page in _all_slot_pages(chat):
+        for line in page.splitlines():
+            slot = fields_of(line)
+            slot_id = slot.get("slot_id")
+            at = _when(slot.get("at") or slot.get("agenda_date") or "")
+            if slot_id and slot_id not in excluded and at is not None and at > now + _REBOOK_LEAD:
+                return True
+    return False
+
 # --- Triage NLP patterns (clause-aware red flags, negations, symptoms) -------------------------
 
 _CLAUSE_SPLIT = re.compile(
@@ -1484,8 +1555,9 @@ def _diverse_offers(
     days: set[str] | None,
     doctors: dict[str, dict[str, str]],
     for_citizen: bool = False,
+    contended: set[str] | frozenset[str] = frozenset(),
 ) -> list[dict[str, str]]:
-    """Prefer the best matches, then cover different days, doctors and known genders."""
+    """Prefer the best matches, then slots no other open case holds, then different days and doctors."""
     remaining = list(slots)
     if for_citizen:
         # The citizen can choose the earliest slot regardless of the order of our lines.
@@ -1497,7 +1569,7 @@ def _diverse_offers(
     seen_doctors: set[str] = set()
     seen_genders: set[str] = set()
     while remaining and len(selected) < _OFFER_LIMIT:
-        def rank(slot: dict[str, str]) -> tuple[bool, bool, int, int]:
+        def rank(slot: dict[str, str]) -> tuple[bool, bool, int, bool, int]:
             day = _slot_day(slot)
             doctor_id = slot["doctor_id"]
             doctor = doctors.get(doctor_id, {})
@@ -1508,6 +1580,7 @@ def _diverse_offers(
                 slot.get("language_unverified") == "true",
                 slot.get("near_lead") == "true",
                 _preference_penalty(slot, day, gender, days, doctor),
+                slot["slot_id"] in contended,
                 -diversity,
             )
 
@@ -2816,12 +2889,14 @@ class _Sent:
 
 
 async def _send_offer_group(
-    city: City, citizen: str, text: str, sent: _Sent, trigger: str,
+    city: City, citizen: str, text: str, sent: _Sent, trigger: str, *, case: str = "",
 ) -> bool:
     slots = {option["slot_id"] for option in _offer_options(text) if option.get("slot_id")}
     if sent.withdrawn or not slots or not await _say(city, citizen, text):
         return False
     sent.groups[trigger] = slots
+    if "relaxed=true" not in text.splitlines()[0].split():
+        _claim_slots(city.agent_id, case, slots, _SOFT_CLAIM_SECONDS)
     return True
 
 
@@ -2834,12 +2909,16 @@ async def _recheck_replacement(
     agent = city.agent_id
     groups = _offer_groups(chat, agent, citizen)
     current = _offer_groups(fresh, agent, citizen)
+    need = (message.need_id or "")[:48]
     if current and (not groups or current[-1].msg_id != groups[-1].msg_id):
+        _LOG.info("care.replace.dropped", extra={"need_id": need, "why": "newer_group"})
         return None
     if _doctor_language(fresh) != (lang, False):
+        _LOG.info("care.replace.dropped", extra={"need_id": need, "why": "doctor_language_changed"})
         return None
     now = max((at for at in (_agenda_now(chat), _agenda_now(fresh)) if at is not None), default=None)
     if now is None:
+        _LOG.info("care.replace.dropped", extra={"need_id": need, "why": "no_agenda"})
         return None
     rejected = _rejected_slots(fresh, agent, citizen)
     return [
@@ -4068,6 +4147,20 @@ async def _advance_alone(
             for row in chat[chat.index(question) + 1:]
         ):
             return
+    # After one of our cancels the citizen gives up about five minutes later, while each Ledger read
+    # costs a delivery round of minutes: re-verifying the prescription and re-reading the slots made the
+    # replacement arrive after the verdict. Re-offer in the same turn from what is already in the case.
+    # The Ledger still refuses a bad hold; an expired prescription keeps the full re-verification.
+    # Only for facility-side cancels, only while the slot pages in hand still hold a future slot, and not
+    # under the prescription-validity rule (P1), where the prescription is re-verified as before.
+    fast_replace = (
+        is_facility_cancel and 0 <= trigger_index < len(chat)
+        and fields_of(chat[trigger_index].text).get("reason") in _FAST_REPLACE_REASONS
+        and _LAST_RULES.get(agent, {}).get("P1") is not True
+        and _slots_in_hand(chat, taken | _lost_slots(agent))
+    )
+    if fast_replace:
+        _LOG.info("care.replace.fast", extra={"need_id": (message.need_id or "")[:48]})
     if ambiguous_language:
         if not _we(chat, agent, "purpose=doctor_language", to=citizen, word="data.request"):
             fields = "doctor_lang"
@@ -4091,7 +4184,7 @@ async def _advance_alone(
             )
         return
 
-    refresh = replacing and sent.refreshing != alternative and not any(
+    refresh = replacing and not fast_replace and sent.refreshing != alternative and not any(
         row.sender == agent and row.recipient == LEDGER
         and first_word(row.text) == "world" and fields_of(row.text).get("page") == "1"
         for row in chat[trigger_index + 1:]
@@ -4107,7 +4200,9 @@ async def _advance_alone(
         elif not original and _preference(chat, "priority") != "P":
             service = _preference(chat, "service_type")
             schedule_procedure = next((code for code, name in _FACILITY_SERVICES.items() if name == service), None)
-        verification = _booking_prescription(city, message, chat, number, trigger_index if replacing else -1)
+        verification = _booking_prescription(
+            city, message, chat, number, trigger_index if replacing and not fast_replace else -1,
+        )
         if schedule_procedure:
             if refresh:
                 sent.refreshing = alternative
@@ -4198,6 +4293,8 @@ async def _advance_alone(
     fetched_pages: set[int] = set()
     world_lines: list[str] = []
     doctors: dict[str, dict[str, str]] = {}
+    lost = _lost_slots(agent)
+    contended = _claimed_elsewhere(agent, key)
     slot_pages = _all_slot_pages(chat)
     scoped = deadline is not None and any(_page(page)[1] > _MAX_PAGE for page in slot_pages)
     if scoped:
@@ -4237,6 +4334,7 @@ async def _advance_alone(
             )
             if slot["slot_id"] not in taken and slot["facility"] not in unavailable
             and _within_booking_schedule(slot, available_days, time_windows)
+            and slot["slot_id"] not in lost
         ]
         if is_facility_cancel:
             # Prefer brand-new slots first, keeping still-free slots from the disrupted group as backup.
@@ -4250,12 +4348,14 @@ async def _advance_alone(
         verified = [slot for slot in chosen if slot.get("language_unverified") != "true"]
         batch = _diverse_offers(
             fully_matched or (verified if doctor_language else chosen),
-            gender=gender, days=pref_days, doctors=doctors, for_citizen=True,
+            gender=gender, days=pref_days, doctors=doctors, for_citizen=True, contended=contended,
         )
         has_days = len({_slot_day(slot) for slot in batch}) >= 2 or (pref_days and len(pref_days) == 1)
         has_doctors = len({slot["doctor_id"] for slot in batch}) >= 2
         if scoped or (len(fully_matched) >= _OFFER_LIMIT and has_days and has_doctors):
             break
+        if fast_replace and batch:
+            break  # more pages would cost another Ledger round before the citizen hears back
         replies = await _next_slot_pages(city, message, chat, procedure, fetched_pages, pages, refresh=refresh)
         if not replies:
             break
@@ -4292,7 +4392,7 @@ async def _advance_alone(
             addresses=addresses,
             trigger=offer_trigger, deadline=deadline,
         )
-        if await _send_offer_group(city, citizen, text_out, sent, offer_trigger):
+        if await _send_offer_group(city, citizen, text_out, sent, offer_trigger, case=key):
             return
 
     already_relaxed = any(
@@ -4319,6 +4419,7 @@ async def _advance_alone(
             if slot["slot_id"] not in taken and slot["facility"] not in unavailable
             and slot.get("language_unverified") != "true"
             and _within_booking_schedule(slot, available_days, time_windows)
+            and slot["slot_id"] not in lost
         ][:2]
         if relaxed:
             addresses = await _facility_addresses(city, {slot["facility"] for slot in relaxed}, procedure)
@@ -5055,6 +5156,9 @@ async def _on_confirm(
             parts[1] = f"offer_id={partner_offer_id}"
             parts.append(f"local_offer_id={offer_id}")
     sent_ok = await _say(city, facility, " ".join(parts))
+    if sent_ok and from_citizen:
+        # Keep the chosen slot away from other cases while the facility holds it; free the rest of the group.
+        _claim_slots(agent, message.need_id or message.msg_id, [slot], _CONFIRM_CLAIM_SECONDS)
     if not sent_ok:
         # Facility unreachable (e.g. TARGET_NOT_VISIBLE): do not retry 4xx; cancel & re-offer.
         service = _FACILITY_SERVICES.get(offer.get("procedure", ""))
@@ -5239,6 +5343,13 @@ async def _partner_cancel(
         return
     confirmed = matching[-1]
     offer_id = confirmed.get("local_offer_id") or confirmed.get("offer_id", "")
+    facility_reason = str(fields.get("reason", ""))
+    _LOG.info("care.facility_cancel", extra={
+        "need_id": (message.need_id or "")[:48], "reason": facility_reason[:40],
+    })
+    if facility_reason not in {"prescription_expired", "rule_p2_no_consent", "consent_declined"}:
+        # The facility could not hold it: keep it out of every case's next offers, not only this one.
+        _mark_slot_lost(city.agent_id, confirmed.get("slot_id", ""))
     if fields.get("reason") in {"prescription_expired", "rule_p2_no_consent", "no_availability"}:
         _invalidate_world_cache(city.agent_id)
         _invalidate(_ledger_cache_key(city, "rules"))
@@ -5657,6 +5768,10 @@ async def _on_refused(
     offer_id = last_hold.get("offer_id", "")
     request_id = last_hold.get("request_id")
     refusal_upper = message.text.upper()
+    _LOG.info("care.ledger_refused", extra={
+        "need_id": (message.need_id or "")[:48],
+        "codes": ",".join(re.findall(r"\b[A-Z][A-Z_]{3,}\b", message.text)[:3]),
+    })
     if any(code in refusal_upper for code in ("CONSENT_MISSING", "PRESCRIPTION_EXPIRED", "NO_CAPACITY", "URGENT_RESERVE", "RULE_P")):
         _invalidate(_ledger_cache_key(city, "rules"))
         if os.environ.get("CITY_ENV") == "cloud":

@@ -1719,6 +1719,11 @@ class LevelSixTests(unittest.IsolatedAsyncioTestCase):
         mailbox.restart()
         mailbox.agenda_now = "2026-11-24T09:00:00Z"
         mailbox.slot_date = "2026-11-25T13:00:00Z"
+        # One agenda day later is 24 real minutes later: the agenda read in hand is that old, so the
+        # slots read with it are past and the replacement must read the world again.
+        agenda_index = next(i for i, row in enumerate(mailbox.rows) if row.text.startswith("agenda agenda_now="))
+        aged = datetime.now(timezone.utc) - timedelta(minutes=24)
+        mailbox.rows[agenda_index] = replace(mailbox.rows[agenda_index], sent_at=aged.isoformat())
         await mailbox.cancel(first)
         latest = mailbox.brain.fields_of(mailbox.groups()[-1].text.splitlines()[0])
         self.assertEqual(latest["booking_deadline"], original["booking_deadline"])
@@ -1735,6 +1740,8 @@ class LevelSixTests(unittest.IsolatedAsyncioTestCase):
         mailbox = Mailbox(slots=4)
         await mailbox.start()
         first = await mailbox.confirm_latest()
+        # Under the prescription-validity rule the replacement still re-verifies the prescription.
+        mailbox.brain._LAST_RULES[DESK] = {"P1": True, "P2": None, "P3": None}
         mailbox.pause_prescription = True
         await mailbox.cancel(first)
         self.assertEqual(len(mailbox.groups()), 1)
@@ -2178,6 +2185,81 @@ class GpHeartQuestionTests(unittest.IsolatedAsyncioTestCase):
         prescription = self.to_citizen(relay)[-1]
         self.assertTrue(prescription.startswith("prescription "))
         self.assertIn("priority=B", prescription)
+
+
+class SlotContentionTests(unittest.IsolatedAsyncioTestCase):
+    """Several open cases share one booking centre process and the same slot pages."""
+
+    def shared(self, first, *others):
+        for mailbox in others:
+            mailbox.brain = first.brain
+        return first.brain
+
+    async def test_facility_cancel_reoffers_in_the_same_turn_without_ledger_reads(self):
+        mailbox = Mailbox(slots=6)
+        await mailbox.start()
+        first = await mailbox.confirm_latest()
+        mailbox.pause_prescription = True
+        mailbox.pause_world = True
+        before = len(mailbox.rows)
+        await mailbox.cancel(first)
+        after = mailbox.rows[before:]
+        self.assertEqual(len(mailbox.groups()), 2)
+        self.assertFalse([row.text for row in after if row.recipient == LEDGER])
+        self.assertNotIn(first["slot_id"], {option["slot_id"] for option in mailbox.options()[-1]})
+
+    async def test_expired_prescription_cancel_still_reverifies(self):
+        mailbox = Mailbox(slots=6)
+        await mailbox.start()
+        first = await mailbox.confirm_latest()
+        mailbox.pause_prescription = True
+        cancel = mailbox.add(FACILITY, DESK, f"cancel offer_id={first['offer_id']} reason=prescription_expired")
+        await mailbox.deliver(cancel)
+        asks = [row for row in mailbox.rows if row.recipient == LEDGER and row.text.startswith("prescription ")]
+        self.assertEqual(len(asks), 2)
+
+    async def test_open_cases_are_offered_different_slots(self):
+        one, two = Mailbox(slots=8), Mailbox(slots=8)
+        self.shared(one, two)
+        await one.start()
+        await two.start()
+        first = {option["slot_id"] for option in one.options()[-1]}
+        second = {option["slot_id"] for option in two.options()[-1]}
+        self.assertEqual(len(first), 2)
+        self.assertEqual(len(second), 2)
+        self.assertFalse(first & second)
+
+    async def test_claimed_slots_are_still_offered_when_nothing_else_fits(self):
+        one, two = Mailbox(slots=2), Mailbox(slots=2)
+        self.shared(one, two)
+        await one.start()
+        await two.start()
+        self.assertEqual(
+            {option["slot_id"] for option in two.options()[-1]},
+            {option["slot_id"] for option in one.options()[-1]},
+        )
+
+    async def test_confirmed_slot_stays_claimed_for_other_cases(self):
+        one, two = Mailbox(slots=3), Mailbox(slots=3)
+        self.shared(one, two)
+        await one.start()
+        group = {option["slot_id"] for option in one.options()[-1]}
+        chosen = await one.confirm_latest()
+        await two.start()
+        offered = {option["slot_id"] for option in two.options()[-1]}
+        self.assertNotIn(chosen["slot_id"], offered)
+        # The other slot of the confirmed group is free again for the next case.
+        self.assertTrue((group - {chosen["slot_id"]}) <= offered)
+
+    async def test_slot_a_facility_could_not_hold_is_kept_from_other_cases(self):
+        one, two = Mailbox(slots=8), Mailbox(slots=8)
+        self.shared(one, two)
+        await one.start()
+        lost = await one.confirm_latest()
+        await one.cancel(lost)
+        one.brain._SLOT_CLAIMS.clear()  # only the lost-slot memory may keep it out
+        await two.start()
+        self.assertNotIn(lost["slot_id"], {option["slot_id"] for option in two.options()[-1]})
 
 
 if __name__ == "__main__":
