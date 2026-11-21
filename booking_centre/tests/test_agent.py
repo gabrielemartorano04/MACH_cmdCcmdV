@@ -1397,7 +1397,8 @@ class LevelSixTests(unittest.IsolatedAsyncioTestCase):
             if row.sender == PARTNER and row.text.startswith("world procedure="):
                 await asyncio.sleep(relay.ledger_latency)
                 index = desk.fields_of(row.text)["page"]
-                line = slot(f"partner-{index}", "remote-doctor",
+                # Beyond the asker's MACH-1.3 after= window (agenda now + 24 h): a partner keeps closer slots back.
+                line = slot(f"partner-{index}", "remote-doctor", date="2026-11-24T11:00:00Z",
                             extra="doctor_lang=it/ka wheelchair=true").replace(FACILITY, PARTNER)
                 reply = relay.add(LEDGER, PARTNER, row.need_id, f"world page={index}/2 procedure=VIS-FIS\n{line}")
                 await relay.dispatch(reply)
@@ -1619,6 +1620,175 @@ class LevelEightTests(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual([s["slot_id"] for s in brain.fitting(rows, now=now, priority="B", lang="it")], ["ORD"])
         self.assertEqual([s["slot_id"] for s in brain.fitting(rows, now=now, priority="U", lang="it")], ["RES", "RES2", "ORD"])
+
+
+
+class MachRingTests(unittest.IsolatedAsyncioTestCase):
+    """MACH-1.3: the asker sets the window, partners answer fast inside it or say why not."""
+
+    ASKER = "agent:other-asst-desk"
+
+    def ask(self, relay, case, extra=""):
+        text = (f"need.request service_type=hospital.physiatry procedure=VIS-FIS priority=B "
+                f"request_id=ring-{case} {extra}").strip()
+        return relay.add(self.ASKER, PARTNER, f"need:{case}", text)
+
+    def answers(self, relay, case):
+        return [row.text for row in relay.rows if row.sender == PARTNER and row.recipient == self.ASKER
+                and row.need_id == f"need:{case}"]
+
+    async def test_desk_sends_window_and_lease_to_partners(self):
+        relay = PushCity()
+        relay.auto_deliver_peers = True
+        relay.lang = "ka"
+        desk = relay.agent(DESK, "booking_centre")
+        relay.agent(PARTNER, "hospital")
+        relay.discoverable = [SimpleNamespace(agent_id=PARTNER, district=7, address=None)]
+        request = relay.add(CITIZEN, DESK, "need:ring-window", "need.request prescription_number=RX-1 lang=ka")
+        await asyncio.wait_for(relay.dispatch(request), timeout=1)
+        await relay.settle()
+        search = next(row.text for row in relay.rows if row.sender == DESK and row.recipient == PARTNER)
+        fields = desk.fields_of(search)
+        self.assertEqual(fields["mach"], "1.3")
+        self.assertEqual(fields["after"], "2026-11-24T10:00")     # agenda now 09:00Z + 24 h, agenda-local
+        self.assertEqual(fields["deadline"], "2026-11-25T10:00")  # priority B: + 2 days
+        self.assertEqual(fields["lease_s"], "900")
+        offered = [row for row in relay.rows if row.sender == PARTNER and row.recipient == DESK]
+        dates = [line for row in offered for line in row.text.splitlines() if "agenda_date=" in line]
+        self.assertTrue(dates)
+        self.assertTrue(all("agenda_date=2026-11-24" in line for line in dates))
+
+    async def test_partner_offers_only_inside_the_asked_window(self):
+        relay = PushCity()
+        relay.agent(PARTNER, "hospital")
+        await relay.dispatch(self.ask(relay, "inside", "mach=1.3 after=2026-11-24T00:00 deadline=2026-11-25T09:30"))
+        await relay.settle()
+        (answer,) = self.answers(relay, "inside")
+        self.assertTrue(answer.startswith("offer "))
+        self.assertIn("mach=1.3", answer)
+        self.assertIn("request_id=ring-inside", answer)
+        self.assertNotIn("agenda_date=2026-11-23", answer)
+        self.assertIn("agenda_date=2026-11-24", answer)
+
+    async def test_partner_says_outside_window_with_next_free(self):
+        relay = PushCity()
+        relay.agent(PARTNER, "hospital")
+        await relay.dispatch(self.ask(relay, "outside", "mach=1.3 after=2026-11-23T09:00 deadline=2026-11-23T10:30"))
+        await relay.settle()
+        (answer,) = self.answers(relay, "outside")
+        self.assertTrue(answer.startswith("cancel "))
+        self.assertIn("reason=outside_window", answer)
+        self.assertIn("request_id=ring-outside", answer)
+        self.assertIn("next_free=2026-11-23T11:00", answer)
+        self.assertNotIn("offer_id=", answer)
+
+    async def test_mach_12_request_without_window_behaves_as_before(self):
+        relay = PushCity()
+        relay.agent(PARTNER, "hospital")
+        await relay.dispatch(self.ask(relay, "legacy"))
+        await relay.settle()
+        (answer,) = self.answers(relay, "legacy")
+        self.assertTrue(answer.startswith("offer "))
+        self.assertIn("agenda_date=2026-11-23", answer)
+
+    async def test_unsupported_procedure_gets_a_fast_no(self):
+        relay = PushCity()
+        relay.agent(PARTNER, "hospital")
+        text = "need.request service_type=specialist_care.cardiology procedure=VIS-CARD priority=B request_id=ring-card"
+        await relay.dispatch(relay.add(self.ASKER, PARTNER, "need:card", text))
+        await relay.settle()
+        (answer,) = self.answers(relay, "card")
+        self.assertEqual(answer, "cancel mach=1.3 reason=procedure_not_offered request_id=ring-card")
+
+    async def test_partner_answers_from_snapshot_when_the_ledger_is_slow(self):
+        relay = PushCity()
+        relay.agent(PARTNER, "hospital")
+        await relay.dispatch(self.ask(relay, "warm"))
+        await relay.settle()
+        world_reads = relay.writes[(LEDGER, "world")]
+        relay.ledger_latency = 30  # the relay of tonight: replies take minutes
+        started = time.perf_counter()
+        await asyncio.wait_for(relay.dispatch(self.ask(relay, "slow", "mach=1.3")), timeout=1)
+        self.assertLess(time.perf_counter() - started, 1)
+        (answer,) = self.answers(relay, "slow")
+        self.assertTrue(answer.startswith("offer "))
+        self.assertEqual(relay.writes[(LEDGER, "world")], world_reads)
+        for task in relay.pending:
+            task.cancel()
+
+
+
+class GpHeartQuestionTests(unittest.IsolatedAsyncioTestCase):
+    """Ambiguous heart phrases: one question, then the protocol row the answer points to."""
+
+    GP = "agent:gp"
+
+    async def turn(self, relay, text, case="need:heart"):
+        message = relay.add(CITIZEN, self.GP, case, text)
+        await relay.dispatch(message)
+        await relay.settle()
+
+    def to_citizen(self, relay):
+        return [row.text for row in relay.rows if row.sender == self.GP and row.recipient == CITIZEN]
+
+    async def asked(self, text):
+        relay = PushCity()
+        relay.agent(self.GP, "gp")
+        await self.turn(relay, text)
+        sent = self.to_citizen(relay)
+        self.assertEqual(len(sent), 1)
+        self.assertIn("controllo di routine", sent[0])
+        self.assertEqual(relay.writes[(LEDGER, "prescribe")], 0)
+        return relay
+
+    async def test_race_phrases_get_one_question(self):
+        for text in (
+            "Gentile Dottore, sento il cuore che batte un po' troppo forte. Vorrei tanto un suo parere.",
+            "Buongiorno, sento cuore che batte veloce. Potrei avere controllo?",
+        ):
+            await self.asked(text)
+
+    async def test_routine_answer_gives_follow_up_priority_p(self):
+        relay = await self.asked("Sento il cuore che batte un po' troppo forte, vorrei un suo parere.")
+        await self.turn(relay, "No, nessun dolore. È solo un controllo di routine.")
+        prescription = self.to_citizen(relay)[-1]
+        self.assertTrue(prescription.startswith("prescription "))
+        self.assertIn("procedure=VIS-CARD", prescription)
+        self.assertIn("priority=P", prescription)
+
+    async def test_racing_now_gives_palpitations_priority_b(self):
+        relay = await self.asked("Sento il cuore che batte veloce. Potrei avere controllo?")
+        await self.turn(relay, "No, niente dolore, ma lo sento accelerato adesso.")
+        prescription = self.to_citizen(relay)[-1]
+        self.assertIn("priority=B", prescription)
+
+    async def test_chest_pain_answer_escalates(self):
+        relay = await self.asked("Sento cuore che batte veloce. Potrei avere controllo?")
+        await self.turn(relay, "Sì, ho anche dolore al petto.")
+        self.assertTrue(self.to_citizen(relay)[-1].startswith("escalate.emergency"))
+        self.assertEqual(relay.writes[(LEDGER, "prescribe")], 0)
+
+    async def test_unclear_answer_never_asks_twice(self):
+        relay = await self.asked("Sento il cuore che batte forte, vorrei un parere.")
+        await self.turn(relay, "Boh, non saprei dirle.")
+        sent = self.to_citizen(relay)
+        self.assertEqual(sum("controllo di routine" in text for text in sent), 1)
+        self.assertIn("priority=B", sent[-1])
+
+    async def test_duplicate_first_message_waits_for_the_answer(self):
+        text = "Sento il cuore che batte forte, vorrei un parere."
+        relay = await self.asked(text)
+        await self.turn(relay, text)
+        self.assertEqual(len(self.to_citizen(relay)), 1)
+        self.assertEqual(relay.writes[(LEDGER, "prescribe")], 0)
+
+    async def test_clear_palpitations_are_prescribed_at_once(self):
+        relay = PushCity()
+        relay.agent(self.GP, "gp")
+        await self.turn(relay, "Ho il cuore che batte forte da ieri.")
+        prescription = self.to_citizen(relay)[-1]
+        self.assertTrue(prescription.startswith("prescription "))
+        self.assertIn("priority=B", prescription)
 
 
 if __name__ == "__main__":

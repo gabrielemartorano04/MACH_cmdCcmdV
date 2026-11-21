@@ -461,6 +461,8 @@ async def main(need: Need, city: City) -> None:
     message = city.inbound
     if message is None:
         return
+    if message.sender == LEDGER:
+        _remember_public_read(city, message)
     if message.sender == LEDGER and first_word(message.text) == "rules":
         _record_rules(city.agent_id, message.text)
     if message.sender == LEDGER and _publish_booking_reply(city.agent_id, message):
@@ -1524,6 +1526,61 @@ _NEGATIVE_ONLY_RE = re.compile(
     re.IGNORECASE,
 )
 
+# "Cuore che batte… vorrei un parere / un controllo" is ambiguous between SYM-PALPITATIONS (B),
+# SYM-FOLLOWUP (P) and a red flag the citizen did not write. In race it cost -1 twice and -2 once,
+# and no word rule can tell them apart: ask once, then decide from the answer.
+_HEART_REQUEST_RE = re.compile(
+    r"\b(?:controll\w*|parere|consult\w*|occhiata|check(?:[- ]?up)?|opinion)\b", re.IGNORECASE,
+)
+_HEART_ROUTINE_RE = re.compile(
+    r"\b(?:routine|controll\w*|check(?:[- ]?up)?|periodic\w*|annual\w*|prevenzion\w*|preventi\w*|regular\w*)\b",
+    re.IGNORECASE,
+)
+_HEART_NOW_RE = re.compile(
+    r"\b(?:accelerat\w*|batt\w*|veloc\w*|forte|palpitazion\w*|tachicardi\w*|impazzit\w*|adesso|"
+    r"racing|pounding|fast|palpitation\w*|now)\b",
+    re.IGNORECASE,
+)
+_HEART_LEAD_RE = re.compile(r"^\s*(?:no|nope|s[iì]|yes)\b[\s,.;:!]*", re.IGNORECASE)
+_HEART_QUESTION_IT = (
+    "Per prescriverle la visita giusta: in questo momento ha dolore al petto o fatica a respirare? "
+    "Se no, mi dica se sente il cuore accelerato adesso oppure se desidera un controllo di routine."
+)
+_HEART_QUESTION_EN = (
+    "To prescribe the right visit: do you have chest pain or trouble breathing right now? "
+    "If not, tell me whether your heart is racing now or you would like a routine check-up."
+)
+
+
+def _gp_asked_heart(chat: list[Message], agent: str, citizen: str) -> Message | None:
+    """Our last message to this citizen, when it was the heart question."""
+    for row in reversed(chat):
+        if row.sender == agent and row.recipient == citizen:
+            low = row.text.lower()
+            asked = ("controllo di routine" in low or "routine check-up" in low) and (
+                "dolore al petto" in low or "chest pain" in low
+            )
+            return row if asked else None
+    return None
+
+
+def _heart_answer(text: str) -> str | None:
+    """SYM-FOLLOWUP or SYM-PALPITATIONS from the answer to the heart question; None when unclear."""
+    prose = _HEART_LEAD_RE.sub("", _prose_of(text))
+    routine = now = False
+    for clause in _subclauses(prose):
+        for pattern, kind in ((_HEART_ROUTINE_RE, "routine"), (_HEART_NOW_RE, "now")):
+            match = pattern.search(clause)
+            if match is None or _NEGATION_RE.search(clause[: match.start()]):
+                continue
+            if kind == "routine":
+                routine = True
+            else:
+                now = True
+    if routine != now:
+        return "SYM-FOLLOWUP" if routine else "SYM-PALPITATIONS"
+    return None
+
 
 def _has_dynamic_red_flag(chat: list[Message], text: str) -> bool:
     """Match any extra red-flag phrases declared by the Ledger ``world`` protocol table."""
@@ -1790,6 +1847,37 @@ async def _gp(city: City, message: Message, chat: list[Message]) -> None:
         if approved is not None:
             await _announce(city, approved, chat, agent)
         return
+
+    if explicit_code is None and not unresolved:
+        question = _gp_asked_heart(chat, agent, message.sender)
+        if question is not None:
+            trigger = next((
+                row for row in reversed(chat[:chat.index(question)] if question in chat else chat)
+                if row.sender == message.sender
+            ), None)
+            asked_at = _when(question.sent_at)
+            unanswered = asked_at is not None and datetime.now(timezone.utc) - asked_at > timedelta(minutes=10)
+            if (
+                trigger is not None and not unanswered
+                and _prose_of(trigger.text).strip().lower() == _prose_of(message.text).strip().lower()
+            ):
+                return  # a duplicate of the first message: the question is already out
+            heart = _heart_answer(message.text)
+            if heart is None:
+                llm_code = await _classify_symptom(city, message)
+                if llm_code == "EMERGENCY":
+                    await _send_emergency(city, message, chat)
+                    return
+                heart = llm_code if llm_code in {"SYM-PALPITATIONS", "SYM-FOLLOWUP"} else None
+            # Unclear answer: never ask twice, prescribe as before the question existed.
+            code = heart or _match_symptom_text(message.text) or "SYM-PALPITATIONS"
+        elif code == "SYM-PALPITATIONS" and _HEART_REQUEST_RE.search(_prose_of(message.text)):
+            if not _replied_after(chat, agent, message):
+                await _say(
+                    city, message.sender, _HEART_QUESTION_EN if english else _HEART_QUESTION_IT,
+                    delivery_key=f"heart:{message.need_id or message.msg_id}",
+                )
+            return
 
     if code is None and not unresolved and _gp_asked_red_flag(chat, agent, message.sender):
         prose = _prose_of(message.text)
@@ -2845,6 +2933,92 @@ def _valid_token(value: object) -> bool:
     return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_:.-]{1,150}", value) is not None
 
 
+# --- MACH-1.3 ring protocol (shared between teams; unknown tokens are ignored by 1.2 peers) -----
+MACH_VERSION = "1.3"
+# The relay takes minutes per hop: ask partners for the longest lease the protocol allows (R6).
+_MACH_LEASE_S = 900
+# A facility answers partners from its last Ledger reads instead of waiting minutes for a new one.
+_SNAPSHOT_MAX_AGE = 600.0
+_SNAPSHOT_REFRESH_AGE = 60.0
+_SNAPSHOT_RESEND_AFTER = 120.0
+_ROLE_PROCEDURE = {"hospital": "VIS-FIS", "specialist_care": "VIS-CARD", "family_counseling": "CONS-GIN"}
+_PUBLIC_SNAPSHOTS: dict[tuple[str, str, str], tuple[float, Message]] = {}
+_SNAPSHOT_QUERIES: dict[tuple[str, str, str], float] = {}
+
+
+def _window_text(at: datetime) -> str:
+    """Agenda date and time as MACH-1.3 writes it (agenda-local, minutes)."""
+    return _agenda_local(at).strftime("%Y-%m-%dT%H:%M")
+
+
+def _window_time(value: str) -> datetime | None:
+    """Read a MACH after=/earliest=/deadline= value; naive values are agenda-local time."""
+    if not value:
+        return None
+    parsed = _when(value)
+    if parsed is not None:
+        return parsed
+    try:
+        naive = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if naive.tzinfo is not None:
+        return naive
+    try:
+        return naive.replace(tzinfo=ZoneInfo("Europe/Rome"))
+    except ZoneInfoNotFoundError:
+        return naive.replace(tzinfo=timezone.utc)
+
+
+def _remember_public_read(city: City, message: Message) -> None:
+    """Keep a facility's latest agenda and slot pages, including Ledger replies that arrive late."""
+    procedure = _ROLE_PROCEDURE.get(role_of())
+    if procedure is None:
+        return
+    head = first_word(message.text)
+    if head == "agenda" and _when(fields_of(message.text).get("agenda_now", "")) is not None:
+        request = "agenda"
+    elif _all_slot_pages([message]):
+        declared = fields_of(message.text.splitlines()[0]).get("procedure")
+        if declared and declared != procedure:
+            return
+        request = f"world procedure={procedure} page={_page(message.text)[0]}"
+    else:
+        return
+    _PUBLIC_SNAPSHOTS[_ledger_cache_key(city, request)] = (time.monotonic(), message)
+
+
+def _partner_snapshot(city: City, procedure: str) -> tuple[list[Message], float] | None:
+    """Agenda plus the slot pages we already hold for this procedure, if recent enough."""
+    now = time.monotonic()
+
+    def recent(request: str) -> tuple[float, Message] | None:
+        entry = _PUBLIC_SNAPSHOTS.get(_ledger_cache_key(city, request))
+        return entry if entry is not None and now - entry[0] <= _SNAPSHOT_MAX_AGE else None
+
+    agenda, first = recent("agenda"), recent(f"world procedure={procedure} page=1")
+    if agenda is None or first is None:
+        return None
+    rows = [agenda[1], first[1]]
+    for page in range(2, _MAX_PAGE + 1):
+        entry = recent(f"world procedure={procedure} page={page}")
+        if entry is None:
+            break
+        rows.append(entry[1])
+    return rows, now - min(agenda[0], first[0])
+
+
+async def _refresh_partner_snapshot(city: City, procedure: str) -> None:
+    """Ask the Ledger again without waiting: the reply refreshes the snapshot when it lands."""
+    now = time.monotonic()
+    for request in ("agenda", f"world procedure={procedure} page=1"):
+        key = _ledger_cache_key(city, request)
+        if now - _SNAPSHOT_QUERIES.get(key, -_SNAPSHOT_RESEND_AFTER) < _SNAPSHOT_RESEND_AFTER:
+            continue
+        _SNAPSHOT_QUERIES[key] = now
+        await _say(city, LEDGER, request)
+
+
 def _remote_searches(chat: list[Message], agent: str, request_id: str) -> set[str]:
     return {
         row.recipient for row in chat
@@ -3063,6 +3237,15 @@ async def _cross_asst_search(
         request += f" lang={lang}"
     if wheelchair:
         request += " wheelchair=true"
+    # MACH-1.3 R4: the asker sets the window. Slots closer than our own margin die before the hold.
+    window_end = priority_deadline or _priority_deadline(now, priority)
+    window_start = now + (_MIN_LEAD_URGENT if priority == "U" else _MIN_LEAD)
+    if window_end is not None and window_start >= window_end:
+        window_start = now + max(lead, timedelta(hours=1))
+    request += f" mach={MACH_VERSION} after={_window_text(window_start)}"
+    if window_end is not None:
+        request += f" deadline={_window_text(window_end)}"
+    request += f" lease_s={_MACH_LEASE_S}"
     deadline = time.monotonic() + _PARTNER_SEARCH_SECONDS
     peers = _remote_searches(chat, agent, request_id)
     candidates: list[str] = []
@@ -3299,16 +3482,31 @@ async def _answer_partner_search(
     request_token = f"request_id={request_id}"
     if any(_we(chat, agent, request_token, to=message.sender, word=act) for act in ("offer", "cancel")):
         return None
+    mach = f"mach={MACH_VERSION}"
     if priority == "P":
-        return f"cancel reason=no_availability {request_token}"
-    chat = await _availability(city, message, chat, procedure)
+        return f"cancel {mach} reason=no_availability {request_token}"
+    # MACH-1.3 R4: the asker's window (after= or earliest=, deadline=), when it sends one.
+    asked_after = _window_time(criteria.get("after") or criteria.get("earliest") or "")
+    asked_deadline = _window_time(criteria.get("deadline", ""))
+    # With the relay taking minutes, a fresh Ledger read would not land inside our reply budget:
+    # answer from the last agenda and slot pages we hold, and refresh them in the background.
+    snapshot = _partner_snapshot(city, procedure)
+    stale = snapshot is not None
+    if snapshot is not None:
+        rows, age = snapshot
+        chat = _merge_history(chat, rows)
+        if age > _SNAPSHOT_REFRESH_AGE:
+            await _refresh_partner_snapshot(city, procedure)
+    else:
+        chat = await _availability(city, message, chat, procedure)
     now = _agenda_now(chat)
     scoped_missing = False
     if now is not None:
-        deadline = _priority_deadline(now, priority)
+        deadline = asked_deadline or _priority_deadline(now, priority)
+        min_lead = max(timedelta(), asked_after - now) if asked_after is not None else timedelta()
         slot_pages = _all_slot_pages(chat)
         scoped = None
-        if deadline is not None and any(_page(page)[1] > _MAX_PAGE for page in slot_pages):
+        if not stale and deadline is not None and any(_page(page)[1] > _MAX_PAGE for page in slot_pages):
             first_day, last_day = _agenda_local(now).date(), _agenda_local(deadline).date()
             dates = [first_day + timedelta(days=i) for i in range((last_day - first_day).days + 1)]
             days = [date.isoformat() for date in dates if date.weekday() < 5]
@@ -3320,7 +3518,7 @@ async def _answer_partner_search(
                 pass
             scoped_missing = scoped is None
         fetched_pages: set[int] = set()
-        for _ in range(_MAX_PAGE if scoped is None else 0):
+        for _ in range(_MAX_PAGE if scoped is None and not stale else 0):
             slot_pages = _all_slot_pages(chat)
             page_nums = [_page(p) for p in slot_pages]
             fetched_pages.update(p for p, _ in page_nums)
@@ -3330,7 +3528,7 @@ async def _answer_partner_search(
                 lines, now=now, priority=priority, lang=criteria.get("lang", ""),
                 procedure=procedure, facility=agent, doctors=_world_doctors(chat),
                 facilities=_world_facilities(chat), wheelchair=criteria.get("wheelchair") == "true",
-                deadline=deadline,
+                deadline=deadline, min_lead=min_lead,
             )
             verified = [slot for slot in slots if slot.get("language_unverified") != "true"]
             if len(verified) >= _OFFER_LIMIT:
@@ -3353,21 +3551,36 @@ async def _answer_partner_search(
         slots = fitting(
             lines, now=_agenda_now(chat) or now, priority=priority, lang=criteria.get("lang", ""),
             procedure=procedure, facility=agent, doctors=doctors, facilities=_world_facilities(chat),
-            wheelchair=criteria.get("wheelchair") == "true", deadline=deadline,
+            wheelchair=criteria.get("wheelchair") == "true", deadline=deadline, min_lead=min_lead,
         )
         batch = _diverse_offers(slots, gender=None, days=None, doctors=doctors)
         offers: list[str] = []
         for slot in batch:
             gender = _doctor_gender(slot, doctors.get(slot["doctor_id"], {}))
-            line = f"offer {_offer_line(slot, None, priority)} {request_token}"
+            line = f"offer {_offer_line(slot, None, priority)} {mach} {request_token}"
             if gender:
                 line += f" doctor_gender={gender}"
             if len("\n".join([*offers, line])) <= 2000:
                 offers.append(line)
         if offers:
             return "\n".join(offers)
+        if asked_after is not None or asked_deadline is not None:
+            # Nothing inside the asker's window: say whether we have slots outside it (MACH-1.3 cancel codes).
+            outside = fitting(
+                lines, now=_agenda_now(chat) or now, priority=priority, lang=criteria.get("lang", ""),
+                procedure=procedure, facility=agent, doctors=doctors, facilities=_world_facilities(chat),
+                wheelchair=criteria.get("wheelchair") == "true", deadline=now + timedelta(days=30), min_lead=min_lead,
+            )
+            later = sorted(
+                at for slot in outside
+                if (at := _when(slot.get("at") or slot.get("agenda_date") or "")) is not None
+                and (deadline is None or at > deadline)
+            )
+            if outside:
+                next_free = f" next_free={_window_text(later[0])}" if later else ""
+                return f"cancel {mach} reason=outside_window {request_token}{next_free}"
     reason = "no_availability" if not scoped_missing and now is not None and _latest_slots(chat) is not None else "facility_unavailable"
-    return f"cancel reason={reason} {request_token}"
+    return f"cancel {mach} reason={reason} {request_token}"
 
 
 async def _desk(
@@ -4654,11 +4867,14 @@ async def _respond_to_partner(city: City, message: Message, procedure: str) -> N
     request_id = criteria.get("request_id")
     if (
         not message.need_id or message.recipient != city.agent_id or not _valid_token(request_id)
-        or criteria.get("procedure") != procedure
-        or criteria.get("service_type") != _FACILITY_SERVICES[procedure]
         or criteria.get("priority") not in {"U", "B", "D", "P"}
     ):
         return
+    # MACH-1.3 R1: a search we cannot serve still gets a fast, explicit "no", never silence.
+    offered_here = (
+        criteria.get("procedure") == procedure
+        and criteria.get("service_type") == _FACILITY_SERVICES[procedure]
+    )
     key = (city.agent_id, message.sender, message.need_id, request_id)
     if key in _PARTNER_ANSWERS:
         return
@@ -4667,9 +4883,14 @@ async def _respond_to_partner(city: City, message: Message, procedure: str) -> N
         try:
             async with asyncio.timeout(_PARTNER_RESPONSE_SECONDS):
                 chat = await city.history(need_id=message.need_id)
-                answer = await _answer_partner_search(city, message, chat, procedure_supported=procedure)
+                if offered_here:
+                    answer = await _answer_partner_search(city, message, chat, procedure_supported=procedure)
+                elif _we(chat, city.agent_id, f"request_id={request_id}", to=message.sender, word="cancel"):
+                    answer = None
+                else:
+                    answer = f"cancel mach={MACH_VERSION} reason=procedure_not_offered request_id={request_id}"
         except (CapError, TimeoutError):
-            answer = f"cancel reason=facility_unavailable request_id={request_id}"
+            answer = f"cancel mach={MACH_VERSION} reason=facility_unavailable request_id={request_id}"
         if answer:
             try:
                 async with asyncio.timeout(1.5):
