@@ -2262,5 +2262,154 @@ class SlotContentionTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(lost["slot_id"], {option["slot_id"] for option in two.options()[-1]})
 
 
+class ModularAndRaceRegressionTests(unittest.IsolatedAsyncioTestCase):
+    """Regressions for live race failures: Consultorio loop, offer diversity, GP renewals/heart, cloud speed."""
+
+    async def test_consultorio_partial_cancel_keeps_siblings_and_honors_earlier_group(self):
+        relay = PushCity()
+        fc = "agent:consultorio"
+        brain = relay.agent(fc, "family_counseling")
+        relay.ledger_latency = 0
+        answer = relay.answer
+
+        async def fc_world(request):
+            if request.text.startswith("world procedure=CONS-GIN"):
+                lines = [
+                    "world page=1/1 procedure=CONS-GIN",
+                    f"slot_id=C1 doctor_id=asst-brera-c1 facility={fc} procedure=CONS-GIN agenda_date=2026-11-24T10:30:00Z doctor_lang=it/en",
+                    f"slot_id=C2 doctor_id=asst-brera-c1 facility={fc} procedure=CONS-GIN agenda_date=2026-11-24T12:00:00Z doctor_lang=it/en",
+                    f"slot_id=C3 doctor_id=asst-brera-c1 facility={fc} procedure=CONS-GIN agenda_date=2026-11-24T14:30:00Z doctor_lang=it/en",
+                ]
+                await relay.dispatch(relay.add(LEDGER, fc, request.need_id, "\n".join(lines)))
+                return
+            await answer(request)
+
+        relay.answer = fc_world
+        case = "need:fc-sibling"
+        await relay.dispatch(relay.add(CITIZEN, fc, case, "Ciao, vorrei prenotare al consultorio."))
+        await relay.settle()
+        groups = brain._offer_groups(relay.rows, fc, CITIZEN)
+        self.assertEqual(len(groups), 1)
+        opts = brain._offer_options(groups[0].text)
+        # Cancel only one slot -> should NOT spam a replacement group that invalidates siblings
+        await relay.dispatch(relay.add(CITIZEN, fc, case, f"cancel offer_id={opts[0]['offer_id']} reason=past"))
+        await relay.settle()
+        self.assertEqual(len(brain._offer_groups(relay.rows, fc, CITIZEN)), 1)
+        # Confirming a sibling slot proceeds directly to hold+commit+receipt
+        await relay.dispatch(relay.add(CITIZEN, fc, case, f"confirm offer_id={opts[1]['offer_id']} consent_ref=CONS-1"))
+        await relay.settle()
+        self.assertTrue(any(
+            row.sender == fc and row.recipient == CITIZEN and row.text.startswith("booking.receipt ")
+            for row in relay.rows
+        ))
+
+    def test_diverse_offers_covers_day_gender_pairs_and_fits_8_under_2000_chars(self):
+        brain = load_brain()
+        now = brain._when("2026-11-23T08:00:00Z")
+        lines = [
+            slot("MON-F1", "asst-brera-h1", "2026-11-24T10:30:00Z", "doctor_lang=it/en"),
+            slot("MON-F2", "asst-brera-h1", "2026-11-24T12:00:00Z", "doctor_lang=it/en"),
+            slot("TUE-M1", "asst-brera-h3", "2026-11-24T14:30:00Z", "doctor_lang=it/fa"),
+            slot("WED-F1", "asst-brera-h1", "2026-11-25T10:30:00Z", "doctor_lang=it/en"),
+            slot("WED-M1", "asst-brera-h2", "2026-11-25T12:00:00Z", "doctor_lang=it"),
+            slot("THU-M1", "asst-brera-h2", "2026-11-26T10:30:00Z", "doctor_lang=it"),
+            slot("THU-M2", "asst-brera-h3", "2026-11-26T14:30:00Z", "doctor_lang=it/fa"),
+            slot("FRI-M1", "asst-brera-h2", "2026-11-27T10:30:00Z", "doctor_lang=it"),
+        ]
+        found = brain.fitting(lines, now=now, priority="D", lang="it")
+        batch = brain._diverse_offers(found, gender=None, days=None, doctors={}, for_citizen=True)
+        self.assertEqual(len(batch), 8)
+        pairs = {(brain._slot_day(s), brain._doctor_gender(s, {})) for s in batch[:6]}
+        self.assertIn(("tue", "f"), pairs)
+        self.assertIn(("tue", "m"), pairs)
+        self.assertIn(("wed", "f"), pairs)
+        self.assertIn(("wed", "m"), pairs)
+        msg = brain._combined_offer_message(
+            batch, "prescription_number-N-2026-11-02-8909050003040008", "D",
+            english=False, addresses={FACILITY: "Via Rivoli 6"}, trigger="t1",
+        )
+        self.assertLessEqual(len(msg), 2000)
+        self.assertGreaterEqual(len(brain._offer_options(msg)), 6)
+
+    def test_clock_skew_tolerant_publish_booking_reply(self):
+        brain = load_brain()
+        read = brain._BookingRead("need:skew", lambda row: brain.first_word(row.text) == "agenda", ttl=60, request="agenda")
+        read.query_id = "q-1"
+        brain._register_booking_read((DESK, "agenda", None), read)
+        # Relay clock 2 seconds behind pod clock
+        skewed_ts = (read.sent_at - timedelta(seconds=2)).isoformat().replace("+00:00", "Z")
+        reply = Message(
+            "chat", LEDGER, "r-skew", need_id="need:skew", recipient=DESK,
+            body={"text": "agenda agenda_now=2026-11-23T09:00:00Z"}, sent_at=skewed_ts,
+        )
+        self.assertTrue(brain._publish_booking_reply(DESK, reply))
+        self.assertTrue(read.ready.is_set())
+
+    async def test_gp_p1_renewal_with_symptom_in_prose_and_heart_yes_no_false_emergency(self):
+        relay = PushCity()
+        gp = "agent:gp"
+        relay.agent(gp, "gp")
+        # 1. P1 renewal mentioning symptom in prose must renew instead of deadlocking on old rx
+        case1 = "need:gp-ren-prose"
+        old_rx = "prescription_number-OLD12345"
+        orig_answer = relay.answer
+
+        async def ren_answer(request):
+            if request.text == f"prescription prescription_number={old_rx}":
+                await relay.dispatch(relay.add(
+                    LEDGER, gp, request.need_id,
+                    f"prescription prescription_number={old_rx} procedure=VIS-FIS priority=B state=expired",
+                ))
+                return
+            await orig_answer(request)
+
+        relay.answer = ren_answer
+        await relay.dispatch(relay.add(
+            CITIZEN, gp, case1,
+            f"Buongiorno, la ricetta {old_rx} per il mal di schiena è scaduta, può rinnovarmela?",
+        ))
+        await relay.settle()
+        sent = [row.text for row in relay.rows if row.sender == gp and row.recipient == CITIZEN and row.need_id == case1]
+        self.assertTrue(sent and sent[-1].startswith("prescription "))
+        self.assertNotIn(old_rx, sent[-1])
+        self.assertIn("procedure=VIS-FIS", sent[-1])
+
+        # 2. Answering "Sì, è un controllo di routine" to the heart question must NOT falsely escalate
+        case2 = "need:gp-heart-yes"
+        await relay.dispatch(relay.add(CITIZEN, gp, case2, "Sento il cuore che batte forte, vorrei un suo parere."))
+        await relay.settle()
+        await relay.dispatch(relay.add(CITIZEN, gp, case2, "Sì, desidero un controllo di routine."))
+        await relay.settle()
+        sent2 = [row.text for row in relay.rows if row.sender == gp and row.recipient == CITIZEN and row.need_id == case2]
+        self.assertFalse(any(t.startswith("escalate.emergency") for t in sent2))
+        self.assertTrue(sent2[-1].startswith("prescription "))
+        self.assertIn("priority=P", sent2[-1])
+
+    async def test_gp_duplicate_prescribe_refusal_still_announces_prescription(self):
+        relay = PushCity()
+        gp = "agent:gp"
+        brain = relay.agent(gp, "gp")
+        case = "need:gp-dup"
+        orig_answer = relay.answer
+
+        async def dup_answer(request):
+            if brain.first_word(request.text) == "prescribe":
+                num = brain.fields_of(request.text)["prescription_number"]
+                await relay.dispatch(relay.add(
+                    LEDGER, gp, request.need_id,
+                    f"refused op=prescribe reason=duplicate prescription_number={num}",
+                ))
+                return
+            await orig_answer(request)
+
+        relay.answer = dup_answer
+        await relay.dispatch(relay.add(CITIZEN, gp, case, "Ho mal di schiena da settimane."))
+        await relay.settle()
+        sent = [row.text for row in relay.rows if row.sender == gp and row.recipient == CITIZEN and row.need_id == case]
+        self.assertEqual(len(sent), 1)
+        self.assertTrue(sent[0].startswith("prescription "))
+        self.assertIn("procedure=VIS-FIS", sent[0])
+
+
 if __name__ == "__main__":
     unittest.main()

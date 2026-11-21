@@ -13,7 +13,7 @@ from httpx import ReadTimeout
 
 BRAIN_FILE = Path(os.environ.get(
     "MACH_BRAIN",
-    "/Users/lucalorusso/Documents/ChatGPT/mach/MACH_cmdCcmdV/family_counseling/agent/agent.py",
+    str(Path(__file__).resolve().parents[2] / "family_counseling" / "agent" / "agent.py"),
 ))
 
 
