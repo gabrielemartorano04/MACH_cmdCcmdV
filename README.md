@@ -33,7 +33,7 @@ cd asst
    ```bash
    git pull --rebase
    ```
-2. **Modifica solo `<agente>/agent/agent.py`** (o eventuali moduli `.py` dentro `<agente>/agent/`).
+2. **Modifica i moduli comuni e di ruolo in `care/`**. Ogni `<agente>/agent/agent.py` dichiara il ruolo e i moduli che gli servono.
    - **Non modificare** `Dockerfile` né `city.yaml`.
    - Non aggiungere file di dati statici: usa API esterne (es. `httpx`, già incluso in `city-sdk`).
 3. **Testa in locale** dalla root della repo (non tocca la città live):
@@ -42,8 +42,9 @@ cd asst
    ```
 4. **Coordina il deploy con il team** (evita deploy paralleli sullo stesso agente o overlap sul roster):
    ```bash
-   city deploy <agente>
+   python3 scripts/sync_agents.py <agente> --deploy
    ```
+   Lo script prepara `<agente>/agent/runtime/` per il contesto di build isolato di City. Per preparare i file senza rilasciare, ometti `--deploy`.
 5. **Subito dopo un deploy riuscito, committa e pusha** (include il bump automatico di `version` in `card.yaml`):
    ```bash
    git add -A

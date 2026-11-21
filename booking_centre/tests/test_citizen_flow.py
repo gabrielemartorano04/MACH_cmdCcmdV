@@ -4,12 +4,9 @@ import unittest
 
 from test_agent import BRAIN, CITIZEN, DESK, FACILITY, LEDGER, Mailbox, PushCity, load_brain
 
-GP_BRAIN = BRAIN.parents[2] / "gp" / "agent" / "agent.py"
-
-
 class CitizenReliability(unittest.IsolatedAsyncioTestCase):
     async def test_redelivery_reuses_llm_result_but_new_envelope_does_not(self):
-        relay = PushCity(GP_BRAIN)
+        relay = PushCity()
         gp = "agent:gp"
         relay.agent(gp, "gp")
         message = relay.add(CITIZEN, gp, "need:repeat", "Ciao, potete aiutarmi?")
@@ -49,7 +46,7 @@ class CitizenReliability(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(brain._current_offer(mailbox.rows, DESK, CITIZEN, option["offer_id"]), option)
 
     async def test_short_need_ids_produce_two_ledger_prescriptions(self):
-        relay = PushCity(GP_BRAIN)
+        relay = PushCity()
         gp = "agent:gp"
         brain = relay.agent(gp, "gp")
         numbers = []
@@ -72,7 +69,7 @@ class CitizenReliability(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(brain._rx("N-NEW-R12345", "one"), brain._rx("N-NEW", "two", suffix_tag="R12345"))
 
     async def test_pending_legacy_prescription_is_recovered(self):
-        relay = PushCity(GP_BRAIN)
+        relay = PushCity()
         gp = "agent:gp"
         relay.agent(gp, "gp")
         message = relay.add(CITIZEN, gp, "N-1", "Ho un forte mal di schiena")
@@ -93,7 +90,7 @@ class CitizenReliability(unittest.IsolatedAsyncioTestCase):
             ("No, preferisco non condividere il referto. follow_up=true", None),
         ]:
             with self.subTest(decision=decision):
-                relay = PushCity(GP_BRAIN)
+                relay = PushCity()
                 specialist = "agent:spec"
                 brain = relay.agent(specialist, "specialist_care")
                 need = "need:late-follow-up"

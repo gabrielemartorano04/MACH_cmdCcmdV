@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 from city_sdk.city import LEDGER, Message, Peer
 
-from test_agent import load_brain, slot
+from test_agent import load_brain, role_brain, slot
 
 
 class RoutingTests(unittest.IsolatedAsyncioTestCase):
@@ -36,7 +36,7 @@ class RoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(selected, ["agent:ring"])
 
     async def test_inbound_search_recovers_single_urgent_slot_beyond_page_eight(self):
-        brain = load_brain()
+        brain = load_brain(role_brain("hospital"))
         agent = "agent:local"
         need_id = "need:world"
         attempts = []

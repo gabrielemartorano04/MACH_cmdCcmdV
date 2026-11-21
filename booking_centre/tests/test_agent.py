@@ -12,7 +12,13 @@ from types import SimpleNamespace
 
 from city_sdk.city import LEDGER, CapError, City, Message
 
-BRAIN = Path(__file__).resolve().parents[1] / "agent" / "agent.py"
+ROOT = Path(__file__).resolve().parents[2]
+BRAIN = ROOT / "booking_centre" / "agent" / "agent.py"
+
+
+def role_brain(role):
+    folder = "specialist" if role == "specialist_care" else role
+    return ROOT / folder / "agent" / "agent.py"
 DESK = "agent:booking"
 FACILITY = "agent:local"
 CITIZEN = "citizen:example"
@@ -590,7 +596,7 @@ class BookingTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any("Non ho trovato" in row.text for row in mailbox.rows))
 
     async def test_facility_resends_booking_data_to_a_citizen_question(self):
-        brain = load_brain()
+        brain = load_brain(role_brain("hospital"))
         rows = [
             Message("chat", LEDGER, "m1", need_id="n1", recipient=FACILITY,
                     body={"text": "committed booking_id=BK-1 ledger_ref=LR-1 hold_id=H1"}),
@@ -623,8 +629,7 @@ PARTNER = "agent:red"
 class PushCity:
     """In-memory Relay and Ledger. Delivery and scoped history are independent."""
 
-    def __init__(self, brain_path=BRAIN):
-        self.brain_path = brain_path
+    def __init__(self):
         self.agents = {}
         self.rows = []
         self.history_reads = Counter()
@@ -641,8 +646,7 @@ class PushCity:
         self.history_visible = lambda row: True
 
     def agent(self, identifier, role, *, brain_path=None):
-        brain = load_brain(brain_path or self.brain_path)
-        brain.role_of = lambda: role
+        brain = load_brain(brain_path or role_brain(role))
         self.agents[identifier] = brain
         return brain
 
@@ -741,8 +745,8 @@ class PushCity:
             await asyncio.gather(*pending)
 
 
-async def concurrent_bookings(path=BRAIN):
-    relay = PushCity(path)
+async def concurrent_bookings():
+    relay = PushCity()
     brain = relay.agent(DESK, "booking_centre")
     initial = [
         relay.add(CITIZEN, DESK, f"need:parallel-{i}",
@@ -1678,8 +1682,7 @@ class RegressionTests(unittest.IsolatedAsyncioTestCase):
 
 class LevelSixTests(unittest.IsolatedAsyncioTestCase):
     async def test_emergency_is_sent_without_loading_history(self):
-        brain = load_brain()
-        brain.role_of = lambda: "gp"
+        brain = load_brain(role_brain("gp"))
         message = Message(
             "chat", CITIZEN, "emergency", need_id="urgent-6", recipient="agent:gp",
             body={"text": "Buongiorno dottore, scusi il disturbo. Da stamattina ho un forte dolore al petto."},
@@ -1821,7 +1824,7 @@ class LevelSixTests(unittest.IsolatedAsyncioTestCase):
 
 
     async def test_late_commit_refusal_is_linked_to_its_hold(self):
-        brain = load_brain()
+        brain = load_brain(role_brain("hospital"))
         relay = PushCity()
         case = "need:late-commit"
         for suffix in ("old", "fresh"):

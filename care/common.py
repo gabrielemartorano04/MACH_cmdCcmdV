@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 
-ROLES = ("booking_centre", "gp", "hospital", "specialist_care", "family_counseling")
 
 
 _MAX_PAGE = 8
@@ -259,41 +258,6 @@ def _slots_in_hand(chat: list[Message], excluded: set[str]) -> bool:
             if slot_id and slot_id not in excluded and at is not None and at > now + _REBOOK_LEAD:
                 return True
     return False
-
-
-def _card_role(text: str) -> str:
-    role = ""
-    types: list[str] = []
-    in_types = False
-    for raw in text.splitlines():
-        line = raw.split("#", 1)[0].rstrip()
-        if not line.strip():
-            continue
-        if line[0] in " \t":
-            if in_types:
-                item = line.strip().removeprefix("-").strip().strip("'\"")
-                if item:
-                    types.append(item)
-            continue
-        in_types = False
-        key, _, value = line.partition(":")
-        value = value.strip().strip("'\"")
-        if key.strip() == "role":
-            role = value
-        elif (
-            key.strip() in {"capabilities", "service_types"}
-            and value.startswith("[")
-            and value.endswith("]")
-        ):
-            types = [part.strip().strip("'\"") for part in value[1:-1].split(",") if part.strip()]
-        elif key.strip() in {"capabilities", "service_types"}:
-            in_types = True
-    if role in ROLES:
-        return role
-    for family in ("specialist_care", "family_counseling", "hospital", "booking_centre", "gp"):
-        if any(item == family or item.startswith(family + ".") for item in types):
-            return family
-    return "hospital" if role == "facility" else ""
 
 
 def words(text: str) -> set[str]:
@@ -654,7 +618,7 @@ async def _ledger_data(
     ), None)
     scope = history if query is None else history[query + 1:]
     existing = None if refresh else next((row for row in reversed(scope) if matches(row)), None)
-    work = _BOOKING_WORK.get()
+    work = _BOOKING_WORK.get() if role_of() != "gp" else None
     if work is not None and (request == "agenda" or request.startswith("world procedure=")):
         previous = history[query] if query is not None and not refresh else None
         reply = existing if request not in work.reads else None
@@ -1127,3 +1091,30 @@ async def _read_p2(city: City, message: Message, chat: list[Message]) -> bool | 
     if reply is None:
         return None
     return _record_rules(city.agent_id, reply.text)["P2"]
+
+
+def _prescription_reply(chat: list[Message], number: str) -> dict[str, str] | None:
+    for row in reversed(chat):
+        if row.sender == LEDGER and first_word(row.text) == "prescription":
+            fields = fields_of(row.text)
+            if fields.get("prescription_number") == number:
+                return fields
+    return None
+
+
+def _prescription_text(number: str, procedure: str, priority: str, *, english: bool) -> str:
+    proc_it, proc_en = _PROC_LABELS.get(procedure, (procedure, procedure))
+    prio_it, prio_en = _PRIO_LABELS.get(priority, (priority, priority))
+    if english:
+        return (
+            f"prescription prescription_number={number} procedure={procedure} priority={priority} "
+            f"Your prescription for {proc_en} (priority {priority}: {prio_en}) has been issued. "
+            "The Booking Centre can use your prescription number to find an appointment; "
+            "remember to mention any preferred weekdays, doctor gender, language, or wheelchair access."
+        )
+    return (
+        f"prescription prescription_number={number} procedure={procedure} priority={priority} "
+        f"Ho emesso la ricetta per {proc_it} con priorità {priority} ({prio_it}). "
+        "Il Centro Prenotazioni può usare questo numero di ricetta per trovare un appuntamento; "
+        "ricordi di indicare eventuali preferenze su giorni, genere del medico, lingua o accesso in carrozzina."
+    )

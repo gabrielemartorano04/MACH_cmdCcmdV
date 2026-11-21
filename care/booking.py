@@ -127,15 +127,6 @@ def _partner_confirmations(chat: list[Message], agent: str, peer: str) -> list[d
     ]
 
 
-def _prescription_reply(chat: list[Message], number: str) -> dict[str, str] | None:
-    for row in reversed(chat):
-        if row.sender == LEDGER and first_word(row.text) == "prescription":
-            fields = fields_of(row.text)
-            if fields.get("prescription_number") == number:
-                return fields
-    return None
-
-
 async def _booking_prescription(
     city: City, message: Message, chat: list[Message], number: str, refresh_after: int,
 ) -> dict[str, str] | None:
@@ -1527,6 +1518,25 @@ async def _advance_alone(
             alternative = _trigger("replay", message.msg_id)
             replay = True
             taken = _rejected_slots(chat, agent, citizen) | in_flight_slots
+    if groups and not alternative and message.sender == citizen and message in chat:
+        last_group = groups[-1]
+        if (
+            chat.index(message) > chat.index(last_group)
+            and understood(message).type == "need.request"
+            and not fields_of(message.text)
+            and (trigger := _trigger("citizen", message.msg_id)) not in visible_triggers
+            and trigger not in sent.groups
+        ):
+            intent = await _classify_text(
+                city, message, "booking-options",
+                "A patient in a booking conversation already has appointment options. "
+                "Return ALTERNATIVE only if the message unambiguously asks to see more appointments. "
+                "Return NONE for acceptance, cancellation, consent, greetings, medical requests, "
+                "questions, or anything ambiguous.",
+                {"ALTERNATIVE", "NONE"},
+            )
+            if intent == "ALTERNATIVE":
+                alternative, trigger_index = trigger, chat.index(message)
     if rounds and not alternative:
         if (
             groups and message.sender == citizen and understood(message).type == "cancel"
@@ -2553,6 +2563,8 @@ async def _on_confirm(
 
     book_here = hold_self or facility == agent
     if book_here:
+        if role_of() == "booking_centre":
+            return
         already_held = any(
             row.sender == agent and row.recipient == LEDGER and first_word(row.text) == "hold"
             and f"slot_id={slot}" in row.text.split()
