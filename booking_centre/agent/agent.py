@@ -110,12 +110,16 @@ _INTRINSIC_RED_FLAG_PATTERNS: tuple[re.Pattern[str], ...] = (
         re.IGNORECASE,
     ),
     re.compile(
-        r"\bnon\s+(?:muovo|sento)\s+(?:pi[uù]\s+)?(?:le\s+|la\s+)?gamb\w*",
+        r"\bnon\s+(?:mi\s+)?(?:muovo|sento)\s+(?:pi[uù]\s+)?(?:le\s+|la\s+)?gamb\w*",
         re.IGNORECASE,
     ),
     re.compile(
-        r"\b(?:non\s+(?:mi\s+)?reggono\s+(?:pi[uù]\s+)?(?:le\s+)?gamb\w*|"
-        r"gamb[ae]\s+non\s+(?:mi\s+)?reggono)\b",
+        r"\b(?:non\s+(?:mi\s+)?(?:reggono|rispondono)\s+(?:pi[uù]\s+)?(?:le\s+)?gamb\w*|"
+        r"gamb[ae]\s+(?:che\s+)?non\s+(?:mi\s+)?(?:reggono|rispondono))\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bnon\s+(?:riesco|riuscivo|posso)\s+(?:pi[uù]\s+)?a\s+(?:reggermi|stare)\s+in\s+piedi\b",
         re.IGNORECASE,
     ),
     re.compile(
@@ -123,62 +127,115 @@ _INTRINSIC_RED_FLAG_PATTERNS: tuple[re.Pattern[str], ...] = (
         re.IGNORECASE,
     ),
     re.compile(
-        r"\b(?:can'?t|cannot|unable\s+to)\s+(?:move|feel|walk\s+on)\b.*\blegs?\b",
+        r"\b(?:can'?t|cannot|unable\s+to)\s+(?:move|feel|walk\s+on)\b.*\blegs?\b|"
+        r"\blegs?\s+(?:won'?t|cannot|can'?t)\s+move\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"\bnon\s+(?:riesco|posso)\s+(?:pi[uù]\s+)?a\s+respirare\b|\b(?:can'?t|cannot)\s+breathe\b",
+        r"\bnon\s+(?:riesco|posso)\s+(?:pi[uù]\s+)?a\s+respirare\b|\bnon\s+prendo\s+aria\b|"
+        r"\b(?:can'?t|cannot)\s+breathe\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bnon\s+(?:riesco|posso)\s+(?:pi[uù]\s+)?a\s+parlare\b|"
+        r"\bnon\s+(?:riesco\s+a\s+)?controll(?:o|are)\s+(?:la\s+)?(?:vescica|urina|sfinter\w*)\b",
         re.IGNORECASE,
     ),
 )
 
 # Positive red-flag expressions (checked with prefix negation inside their clause).
 _POSITIVE_RED_FLAG_PATTERNS: tuple[re.Pattern[str], ...] = (
-    # Thoracic / chest pain, tightness, pressure, crushing sensation
-    re.compile(r"\bdolor[ei]\s+(?:forte\s+|acut[oi]\s+)?(?:al|nel|sul)\s+(?:petto|torace|sterno)\b", re.IGNORECASE),
+    # Thoracic / chest pain, tightness, pressure, crushing sensation, radiating cardiac pain
+    re.compile(
+        r"\bdolor[ei]\s+(?:(?:\w+\s+){0,2})?(?:al|nel|sul|dietro\s+(?:lo|il))\s+(?:petto|torace|sterno)\b",
+        re.IGNORECASE,
+    ),
     re.compile(r"\bdolor[ei]\s+(?:toracic[oi]|retrosternal\w*|allo\s+sterno)\b", re.IGNORECASE),
-    re.compile(r"\bmale\s+(?:forte\s+)?(?:al|nel|sul)\s+(?:petto|torace)\b", re.IGNORECASE),
+    re.compile(r"\bmale\s+(?:(?:\w+\s+){0,2})?(?:al|nel|sul)\s+(?:petto|torace)\b", re.IGNORECASE),
     re.compile(r"\b(?:fa\s+male|duole)\s+(?:il\s+)?(?:petto|torace)\b", re.IGNORECASE),
-    re.compile(r"\bfitt[ae]\s+(?:fort[ei]\s+)?(?:al|nel|sul)\s+(?:petto|torace)\b", re.IGNORECASE),
-    re.compile(r"\bmors[ae]\s+(?:al|nel|sul)\s+(?:petto|torace)\b", re.IGNORECASE),
-    re.compile(r"\boppression[ei]\s+(?:al|nel|sul|del)?\s*(?:petto|torac\w*)\b", re.IGNORECASE),
-    re.compile(r"\bpeso\s+(?:sul|al|nel)\s+(?:petto|torace)\b", re.IGNORECASE),
-    re.compile(r"\b(?:mi\s+)?(?:stringe|sento\s+stringere)\s+(?:il\s+)?(?:petto|torace)\b", re.IGNORECASE),
-    re.compile(r"\bcostrizion[ei]\s+(?:al|nel|sul)?\s*(?:petto|torac\w*)\b", re.IGNORECASE),
-    re.compile(r"\bchest\s+(?:pain|tightness|pressure|hurts?|crushing|squeezing)\b", re.IGNORECASE),
-    re.compile(r"\b(?:pain|tightness|pressure|crushing)\s+in\s+(?:my|the)\s+chest\b", re.IGNORECASE),
+    re.compile(r"\b(?:petto|torace)\s+(?:che\s+)?(?:fa\s+male|stringe|brucia|scoppia|opprime)\b", re.IGNORECASE),
+    re.compile(r"\bfitt[ae]\s+(?:(?:\w+\s+){0,2})?(?:al|nel|sul)\s+(?:petto|torace)\b", re.IGNORECASE),
+    re.compile(r"\b(?:mors[ae]|macigno)\s+(?:(?:\w+\s+){0,2})?(?:al|nel|sul)\s+(?:petto|torace)\b", re.IGNORECASE),
+    re.compile(r"\boppression[ei]\s+(?:(?:\w+\s+){0,2})?(?:al|nel|sul|del)?\s*(?:petto|torac\w*)\b", re.IGNORECASE),
+    re.compile(r"\bpeso\s+(?:(?:\w+\s+){0,2})?(?:sul|al|nel)\s+(?:petto|torace)\b", re.IGNORECASE),
+    re.compile(
+        r"\b(?:mi\s+(?:si\s+[eè]\s+)?)?(?:stringe|stretto|sento\s+stringere)\s+(?:il\s+)?(?:petto|torace)\b|"
+        r"\bsento\s+il\s+(?:petto|torace)\s+(?:stretto|oppresso|pesante)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\bcostrizion[ei]\s+(?:(?:\w+\s+){0,2})?(?:al|nel|sul)?\s*(?:petto|torac\w*)\b", re.IGNORECASE),
+    re.compile(
+        r"\b(?:dolore|fitte)\s+(?:che\s+)?(?:si\s+)?irradi\w*\s+(?:al\s+braccio\s+sinistro|alla\s+mandibola)\b|"
+        r"\bdolore\s+(?:forte\s+|acuto\s+)?al\s+braccio\s+sinistro\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:crushing|severe|sharp|tight|heavy)?\s*chest\s+(?:pain|tightness|pressure|hurts?|crushing|squeezing)\b|"
+        r"\bchest\s+(?:feels?\s+)?(?:tight|heavy|crushing|is\s+killing\s+me)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:pain|tightness|pressure|crushing)\s+in\s+(?:my|the)\s+chest\b|"
+        r"\bpain\s+radiating\s+to\s+(?:my\s+|the\s+)?(?:left\s+arm|jaw)\b",
+        re.IGNORECASE,
+    ),
     re.compile(r"\b(?:infart[oi]|attacco\s+di\s+cuore|heart\s+attack)\b", re.IGNORECASE),
-    # Loss of strength / weakness / paralysis in legs
+    # Loss of strength / weakness / paralysis in legs, cauda equina, acute stroke/seizure
     re.compile(
         r"\b(?:perdita\s+di\s+forza|pers[oa]\s+(?:la\s+)?forza|perdo\s+(?:la\s+)?forza|"
-        r"calo\s+di\s+forza|mancanza\s+di\s+forza|debolezza|paralisi|cediment[oi]|"
-        r"perdita\s+di\s+sensibilit[aà])\s+(?:alle|nelle|delle|di)?\s*gamb\w*",
+        r"sto\s+perdendo\s+(?:la\s+)?forza|calo\s+di\s+forza|mancanza\s+di\s+forza|"
+        r"debolezza|paralisi|cediment[oi]|perdita\s+di\s+sensibilit[aà])\s+"
+        r"(?:improvvis[ao]\s+)?(?:alle|nelle|delle|di)?\s*gamb\w*",
         re.IGNORECASE,
     ),
     re.compile(
-        r"\bgamb[ae]\s+(?:debol\w*|paralizzat\w*|addormentat\w*|che\s+cedono|molli)\b",
+        r"\bgamb[ae]\s+(?:debol\w*|paralizzat\w*|addormentat\w*|che\s+cedono|molli|bloccat\w*)\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"\b(?:loss\s+of\s+strength|lost\s+(?:the\s+)?strength|weakness|numbness|paralysis)\s+"
-        r"in\s+(?:the\s+|my\s+)?legs?\b",
+        r"\b(?:loss\s+of\s+strength|lost\s+(?:the\s+|my\s+)?strength|losing\s+strength|"
+        r"weakness|numbness|paralysis)\s+in\s+(?:the\s+|my\s+)?legs?\b",
         re.IGNORECASE,
     ),
-    re.compile(r"\blegs?\s+(?:are\s+)?(?:weak|giving\s+out|paralyzed|numb)\b", re.IGNORECASE),
+    re.compile(r"\blegs?\s+(?:are\s+|feel\s+)?(?:weak|giving\s+out|paralyzed|numb)\b", re.IGNORECASE),
     re.compile(r"\bleg\s+(?:weakness|paralysis)\b", re.IGNORECASE),
-    # Syncope / loss of consciousness
     re.compile(
-        r"\b(?:sveniment[oi]|sono\s+svenut[oa]|sto\s+per\s+svenire|perdita\s+di\s+coscienza|"
-        r"fainted|passed\s+out|loss\s+of\s+consciousness)\b",
+        r"\b(?:perdita\s+di\s+controllo\s+(?:della\s+vescica|degli\s+sfinteri)|incontinenza\s+improvvisa|"
+        r"loss\s+of\s+(?:bladder|bowel)\s+control)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:ictus|stroke|bocca\s+storta|face\s+drooping|slurred\s+speech|"
+        r"met[aà]\s+(?:del\s+)?(?:viso|corpo)\s+paralizzat\w*|convulsion[ei]|seizures?)\b",
+        re.IGNORECASE,
+    ),
+    # Syncope / loss of consciousness / severe bleeding
+    re.compile(
+        r"\b(?:sveniment[oi]|svengo|sono\s+svenut[oa]|sto\s+(?:per\s+|sentendomi\s+)svenire|"
+        r"mi\s+sto\s+sentendo\s+svenire|perdita\s+di\s+(?:coscienza|sensi)|"
+        r"ho\s+perso\s+(?:conoscenza|coscienza|i\s+sensi)|collass[oa]\w*|"
+        r"fainted|fainting|passed\s+out|about\s+to\s+pass\s+out|blacked\s+out|"
+        r"loss\s+of\s+consciousness|unconscious)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:emorragi\w*|sanguinamento\s+(?:abbondante|forte|grave|incontrollabil\w*)|"
+        r"perdo\s+(?:molto|tant[oa])\s+sangue|perdita\s+di\s+sangue\s+(?:abbondante|forte|grave)|"
+        r"(?:heavy|severe|uncontrollable)\s+bleeding|h(?:a)?emorrhag\w*)\b",
         re.IGNORECASE,
     ),
     # Dyspnea / breathing difficulty (checked with prefix negation inside its clause)
     re.compile(
         r"\b(?:faccio\s+fatica|fatica|difficolt[aà]|stento)\s+(?:a|di)\s+respirare\b|"
+        r"\brespiro\s+(?:a\s+fatica|male)\b|"
         r"\bdifficolt[aà]\s+respiratori\w*\b|\bdispne\w*\b|"
         r"\b(?:mi\s+)?manca(?:no)?\s+(?:il\s+respiro|il\s+fiato|l[' ]aria)\b|"
+        r"\bmancanza\s+di\s+(?:respiro|fiato|aria)\b|"
+        r"\b(?:sto\s+)?soffoc\w*\b|\bsenso\s+di\s+soffocamento\b|"
+        r"\baffanno\s+(?:grave|forte|improvviso)\b|"
         r"\bfiato\s+corto\b|\bsenza\s+(?:fiato|respiro|aria)\b|"
         r"\b(?:difficulty|trouble|hard|struggling)\s+(?:to\s+)?breath(?:e|ing)\b|"
+        r"\b(?:struggling|gasping)\s+for\s+air\b|\b(?:choking|suffocating)\b|"
         r"\bshort(?:ness)?\s+of\s+breath\b|\bcan'?t\s+catch\s+(?:my\s+)?breath\b",
         re.IGNORECASE,
     ),
@@ -186,8 +243,9 @@ _POSITIVE_RED_FLAG_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 _RED_FLAG_HINT_RE = re.compile(
     r"\b(?:pett[oi]|torac\w*|stern\w*|chest|gamb[ae]|legs?|forza|strength|muover\w*|"
-    r"paral\w*|respir\w*|breath\w*|sven\w*|faint\w*|mors[ae]|oppress\w*|costrizion\w*|"
-    r"infart\w*|emergenz\w*|112|118)\b",
+    r"paral\w*|respir\w*|breath\w*|soffoc\w*|sven\w*|faint\w*|collass\w*|sensi|"
+    r"mors[ae]|oppress\w*|costrizion\w*|infart\w*|ictus|stroke|convulsion\w*|seizur\w*|"
+    r"emorrag\w*|sanguin\w*|emergenz\w*|112|118)\b",
     re.IGNORECASE,
 )
 
@@ -402,6 +460,8 @@ async def main(need: Need, city: City) -> None:
     message = city.inbound
     if message is None:
         return
+    if message.sender == LEDGER and first_word(message.text) == "rules":
+        _record_rules(city.agent_id, message.text)
     if message.sender == LEDGER and _publish_booking_reply(city.agent_id, message):
         await _resume_bookings(city.agent_id)
         return
@@ -411,11 +471,22 @@ async def main(need: Need, city: City) -> None:
     if text == "__error__":
         raise RuntimeError("application")
     role = role_of()
-    explicit_emergency = need.is_emergency or understood(message).body.get("is_emergency") is True
+    parsed_in = understood(message)
+    in_fields = fields_of(message.text)
+    explicit_emergency = (
+        need.is_emergency
+        or parsed_in.body.get("is_emergency") is True
+        or parsed_in.body.get("red_flag") is True
+        or in_fields.get("is_emergency", "").lower() == "true"
+        or in_fields.get("red_flag", "").lower() == "true"
+    )
+    has_booking_ops = bool(
+        in_fields.keys() & {"offer_id", "slot_id", "booking_id", "consent_ref", "ledger_ref"}
+    )
     allow_free_red_flag = role == "gp" or (
-        role == "family_counseling"
-        and understood(message).type == "need.request"
+        parsed_in.type == "need.request"
         and _number([message]) is None
+        and not has_booking_ops
     )
     if message.sender.startswith("citizen:") and (
         explicit_emergency or (allow_free_red_flag and _analyze_red_flags(text)[0])
@@ -893,10 +964,15 @@ async def _ledger_data(
 
 
 def _rx(need_id: str | None, msg_id: str, *, suffix_tag: str = "") -> str:
-    raw = (need_id or msg_id or "CASE").upper()
-    if suffix_tag:
-        raw = f"{raw}-{suffix_tag.upper()}"
-    suffix = "".join(ch if ch.isalnum() or ch == "-" else "-" for ch in raw).strip("-")
+    base = (need_id or msg_id or "CASE").upper()
+    base = "".join(ch if ch.isalnum() or ch == "-" else "-" for ch in base).strip("-")
+    tag = "".join(ch if ch.isalnum() or ch == "-" else "-" for ch in suffix_tag.upper()).strip("-")
+    if tag:
+        max_base = max(1, 40 - len(tag) - 1)
+        suffix = f"{base[:max_base].rstrip('-')}-{tag}"
+    else:
+        suffix = base[:40]
+    suffix = suffix.strip("-")
     if len(suffix) < 4:
         suffix = (suffix + "0000")[:4]
     number = "prescription_number-" + suffix[:40]
@@ -1190,6 +1266,15 @@ def _priority_deadline(now: datetime, priority: str | None) -> datetime | None:
     return None
 
 
+def _is_urgent_reserve(slot: dict[str, str]) -> bool:
+    return (
+        slot.get("urgent_reserve", "").lower() in {"true", "1", "yes"}
+        or slot.get("urgent_only", "").lower() in {"true", "1", "yes"}
+        or slot.get("reserved", "").lower() in {"true", "1", "yes", "u", "urgent"}
+        or slot.get("reserve", "").lower() in {"true", "1", "yes", "u", "urgent"}
+    )
+
+
 def fitting(
     lines: list[str],
     *,
@@ -1209,7 +1294,7 @@ def fitting(
     """Rank known eligible slots before presenting them to the citizen."""
     horizon = deadline or _priority_deadline(now, priority)
 
-    chosen: list[tuple[bool, bool, int, bool, datetime, str, dict[str, str]]] = []
+    chosen: list[tuple[bool, bool, int, bool, bool, datetime, str, dict[str, str]]] = []
     slots: dict[str, dict[str, str]] = {}
     for line in lines:
         slot = fields_of(line)
@@ -1227,7 +1312,8 @@ def fitting(
         free = slot.get("free")
         if free is not None and (free.lower() == "false" or free.lstrip("-").isdigit() and int(free) <= 0):
             continue
-        if slot.get("urgent_reserve", "").lower() == "true" and priority != "U":
+        reserved_u = _is_urgent_reserve(slot)
+        if reserved_u and priority != "U":
             continue
         lead = _MIN_LEAD_URGENT if priority == "U" else _MIN_LEAD
         expiry = _when(slot.get("expiry", "")) or at
@@ -1267,9 +1353,14 @@ def fitting(
         if near_lead:
             slot["near_lead"] = "true"
         penalty = _preference_penalty(slot, _slot_day(slot, at), gender, days, doctor)
-        chosen.append((language_match is LanguageMatch.UNKNOWN, near_lead, penalty, at - now < _PREFERRED_LEAD, at, slot_id, slot))
-    chosen.sort(key=lambda item: item[:6])
-    return [slot for _, _, _, _, _, _, slot in chosen]
+        # For U priority, prefer urgent-reserved slots first to preserve ordinary capacity for B/D.
+        prefer_reserve = not (priority == "U" and reserved_u)
+        chosen.append((
+            language_match is LanguageMatch.UNKNOWN, near_lead, penalty,
+            at - now < _PREFERRED_LEAD, prefer_reserve, at, slot_id, slot,
+        ))
+    chosen.sort(key=lambda item: item[:7])
+    return [slot for _, _, _, _, _, _, _, slot in chosen]
 
 
 def _diverse_offers(
@@ -1347,6 +1438,91 @@ def _prescription_text(number: str, procedure: str, priority: str, *, english: b
     )
 
 
+_AFFIRMATIVE_RE = re.compile(
+    r"^\s*(?:s[iì]|yes|yep|yeah|confermo|esatto|certo|assolutamente|affermativo|"
+    r"purtroppo\s+s[iì]|proprio\s+cos[iì]|correct|indeed|i\s+do|yes\s+i\s+do)\b",
+    re.IGNORECASE,
+)
+_NEGATIVE_ONLY_RE = re.compile(
+    r"^\s*(?:no|nope|nessun[ao]?|niente|nulla|negativo|non\s+ho|none|no\s+thanks|nothing)\b",
+    re.IGNORECASE,
+)
+
+
+def _has_dynamic_red_flag(chat: list[Message], text: str) -> bool:
+    """Match any extra red-flag phrases declared by the Ledger ``world`` protocol table."""
+    flags: list[str] = []
+    for row in chat:
+        if row.sender != LEDGER:
+            continue
+        for line in row.text.splitlines():
+            raw = fields_of(line).get("red_flags") or fields_of(line).get("red_flag")
+            if not raw:
+                continue
+            for token in re.split(r"[/,|;]+", raw):
+                cleaned = token.replace("_", " ").strip().lower()
+                if len(cleaned) >= 4 and cleaned not in {"true", "false", "none"}:
+                    flags.append(cleaned)
+    if not flags:
+        return False
+    for clause in _subclauses(text):
+        low = clause.lower()
+        for phrase in flags:
+            pos = low.find(phrase)
+            if pos >= 0 and not _NEGATION_RE.search(clause[:pos]):
+                return True
+    return False
+
+
+def _gp_asked_red_flag(chat: list[Message], agent: str, citizen: str) -> bool:
+    for row in reversed(chat):
+        if row.sender == agent and row.recipient == citizen:
+            low = row.text.lower()
+            return any(
+                marker in low for marker in (
+                    "dolore al torace", "dolore al petto", "chest pain",
+                    "difficoltà a respirare", "fatica a respirare", "trouble breathing",
+                )
+            )
+    return False
+
+
+def _gp_renewal_number(need_id: str | None, msg_id: str, old_number: str) -> str:
+    tag = hashlib.sha256(f"{old_number}:{need_id or msg_id}".encode()).hexdigest()[:6]
+    new_number = _rx(need_id, msg_id, suffix_tag=f"R{tag}")
+    if new_number == old_number:
+        new_number = _rx(msg_id, need_id or "REN", suffix_tag="REN")
+    return new_number
+
+
+async def _gp_issue_renewal_from_reply(
+    city: City,
+    chat: list[Message],
+    citizen: str,
+    old_number: str,
+    reply: dict[str, str],
+    need_id: str | None,
+    msg_id: str,
+) -> bool:
+    procedure = reply.get("procedure")
+    priority = reply.get("priority")
+    if not procedure or not priority:
+        return False
+    new_number = _gp_renewal_number(need_id, msg_id, old_number)
+    token = f"prescription_number={new_number}"
+    agent = city.agent_id
+    if _we(chat, agent, token, to=citizen, word="prescription"):
+        return True
+    approved = _latest(chat, "prescribed", token)
+    if approved is not None:
+        await _announce(city, approved, chat, agent)
+        return True
+    if _we(chat, agent, token, to=LEDGER, word="prescribe"):
+        return True
+    await _say(city, LEDGER, f"prescribe patient={citizen} procedure={procedure} priority={priority} {token}")
+    return True
+
+
 async def _gp_renewal(
     city: City,
     message: Message,
@@ -1362,21 +1538,16 @@ async def _gp_renewal(
         send = partial(_say, city, LEDGER, request)
     chat = await _until(
         city, message.need_id, chat, lambda rows: _prescription_reply(rows, old_number) is not None,
-        accept=lambda row: _prescription_reply([row], old_number) is not None, send=send,
+        accept=lambda row: _prescription_reply([row], old_number) is not None,
+        timeout=2.5, send=send,
     )
     reply = _prescription_reply(chat, old_number)
     if reply is None:
-        return False
-    procedure = reply.get("procedure")
-    priority = reply.get("priority")
-    if not procedure or not priority:
-        return False
-    tag = hashlib.sha256(f"{old_number}:{message.need_id or message.msg_id}".encode()).hexdigest()[:6]
-    new_number = _rx(message.need_id, message.msg_id, suffix_tag=f"R{tag}")
-    if new_number == old_number:
-        new_number = _rx(message.msg_id, message.need_id or "REN", suffix_tag="REN")
-    await _issue_prescription(city, message, chat, new_number, procedure, priority)
-    return True
+        # Leave the renewal in flight: the Ledger's ``prescription`` push will complete it in _gp.
+        return send is not None or _exact(chat, agent, request)
+    return await _gp_issue_renewal_from_reply(
+        city, chat, message.sender, old_number, reply, message.need_id, message.msg_id,
+    )
 
 
 async def _issue_prescription(
@@ -1450,6 +1621,23 @@ async def _classify_symptom(city: City, message: Message) -> str | None:
 async def _gp(city: City, message: Message, chat: list[Message]) -> None:
     agent = city.agent_id
     if message.sender == LEDGER:
+        if first_word(message.text) == "prescription":
+            reply = fields_of(message.text)
+            old_number = reply.get("prescription_number", "")
+            citizen = _citizen(chat)
+            if old_number and citizen and citizen.startswith("citizen:"):
+                req = next((
+                    row for row in reversed(chat)
+                    if row.sender == citizen and (
+                        fields_of(row.text).get("prescription_number") == old_number
+                        or _extract_rx_token(row.text) == old_number
+                    )
+                ), None)
+                if req is not None:
+                    await _gp_issue_renewal_from_reply(
+                        city, chat, citizen, old_number, reply, message.need_id, req.msg_id,
+                    )
+            return
         if _refuses(message.text, "prescribe") and "duplicate" not in words(message.text):
             number = fields_of(message.text).get("prescription_number")
             citizen = next((
@@ -1472,16 +1660,18 @@ async def _gp(city: City, message: Message, chat: list[Message]) -> None:
     if not message.sender.startswith("citizen:"):
         return
 
-    number = _rx(message.need_id, message.msg_id)
-    token = f"prescription_number={number}"
-    if _we(chat, agent, token, to=LEDGER, word="prescribe"):
-        approved = _latest(chat, "prescribed", token)
-        if approved is not None:
-            await _announce(city, approved, chat, agent)
+    if _has_dynamic_red_flag(chat, message.text):
+        await _send_emergency(city, message, chat)
         return
+
     parsed_body = understood(message).body
     _, unresolved = _analyze_red_flags(message.text)
     english = _reply_english(chat, message.text)
+    if _gp_asked_red_flag(chat, agent, message.sender):
+        prose = _prose_of(message.text)
+        if _AFFIRMATIVE_RE.search(prose) and not _NEGATION_RE.search(prose):
+            await _send_emergency(city, message, chat)
+            return
     explicit_code = parsed_body.get("symptom_code")
     code = explicit_code if isinstance(explicit_code, str) and explicit_code else None
     if code is None:
@@ -1491,17 +1681,37 @@ async def _gp(city: City, message: Message, chat: list[Message]) -> None:
         or fields_of(message.text).get("prescription_number")
         or _extract_rx_token(message.text)
     )
+    # Check P1 prescription renewal BEFORE initial-rx dedup so renewals in the same need_id never deadlock.
     if code is None and not unresolved and isinstance(old_number, str) and old_number:
         if await _gp_renewal(city, message, chat, old_number):
             return
 
-    if code is None:
+    number = _rx(message.need_id, message.msg_id)
+    token = f"prescription_number={number}"
+    if _we(chat, agent, token, to=LEDGER, word="prescribe"):
+        approved = _latest(chat, "prescribed", token)
+        if approved is not None:
+            await _announce(city, approved, chat, agent)
+        return
+
+    if code is None and not unresolved and _gp_asked_red_flag(chat, agent, message.sender):
+        prose = _prose_of(message.text)
+        if _NEGATIVE_ONLY_RE.search(prose):
+            for prev in reversed(chat):
+                if prev.sender == message.sender and prev.msg_id != message.msg_id:
+                    recovered = understood(prev).body.get("symptom_code") or _match_symptom_text(prev.text)
+                    if isinstance(recovered, str) and recovered:
+                        code = recovered
+                        break
+
+    if code is None or unresolved:
         llm_code = await _classify_symptom(city, message)
         if llm_code == "EMERGENCY":
             await _send_emergency(city, message, chat)
             return
-        if llm_code is not None and not unresolved:
-            code = llm_code
+        if llm_code is not None:
+            code = code or llm_code
+            unresolved = False
 
     # A structured need already gives us the protocol input. For free text with an
     # unresolved red-flag hint, ask about that hint before starting routine care.
@@ -1946,12 +2156,12 @@ def _booking_preference(chat: list[Message], key: str, *aliases: str) -> object 
 
 
 def _number(chat: list[Message]) -> str | None:
-    value = _preference(chat, "prescription_number")
-    if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{1,99}", value):
-        return value
     for row in reversed(chat):
         if not row.sender.startswith("citizen:"):
             continue
+        value = _preference([row], "prescription_number")
+        if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{1,99}", value):
+            return value
         found = _extract_rx_token(row.text)
         if found:
             return found
@@ -2437,6 +2647,8 @@ async def _booking_turn(city: City, message: Message) -> None:
                 else:
                     await _advance(city, message, fixed=None)
             return
+        if os.environ.get("CITY_ENV") == "cloud" and message.sender.startswith("citizen:"):
+            await _maybe_refresh_rules(city, message)
         key = (city.agent_id, message.need_id or message.msg_id)
         async with _case_gate(_TURN_GATES, key):
             chat = await _case_history(city, message)
@@ -3160,12 +3372,21 @@ async def _advance_alone(
         return
     if alternative in visible_triggers or alternative in sent.groups:
         return
-    if rounds >= MAX_OFFER_ROUNDS and not (is_facility_cancel or replay):
+    number = None if fixed else _number(chat)
+    earlier_numbers = {
+        option.get("prescription_number")
+        for group in groups
+        for option in _offer_options(group.text)
+        if option.get("prescription_number")
+    }
+    is_renewal = bool(number and earlier_numbers and number not in earlier_numbers)
+    if is_renewal:
+        taken = _rejected_slots(chat, agent, citizen) | in_flight_slots
+    if rounds >= MAX_OFFER_ROUNDS and not (is_facility_cancel or replay or is_renewal):
         await _offer_outcome(city, chat, citizen, limit=True)
         return
     offer_trigger = alternative or _trigger("initial", key)
     replacing = bool(alternative)
-    number = None if fixed else _number(chat)
     if ambiguous_language:
         if not _we(chat, agent, "purpose=doctor_language", to=citizen, word="data.request"):
             fields = "doctor_lang"
@@ -3226,7 +3447,8 @@ async def _advance_alone(
             and _our_offer(chat, agent, fields_of(row.text).get("offer_id", "")).get("prescription_number") == number
             for row in chat
         )
-        if (reply or {}).get("state") == "expired" or (expired_cancel and reply is None):
+        p1_active = _LAST_RULES.get(agent, {}).get("P1") is True
+        if _prescription_locally_expired(reply, _agenda_now(chat), p1_active=p1_active) or (expired_cancel and reply is None):
             if not _we(chat, agent, "purpose=prescription_renewal", to=citizen, word="data.request"):
                 note = (
                     "The prescription has expired. I can resume your search as soon as your GP renews it."
@@ -3276,13 +3498,18 @@ async def _advance_alone(
         )
         return
 
-    # Keep the priority window from the first offer, including across restarts.
+    # Keep the priority window from the first offer for the SAME prescription (renewals get a fresh window).
+    same_rx_groups = [
+        group for group in groups
+        if not number or any(option.get("prescription_number") == number for option in _offer_options(group.text))
+    ]
     deadline = next((
-        at for group in groups
+        at for group in same_rx_groups
         if (at := _when(fields_of(group.text.splitlines()[0]).get("booking_deadline", ""))) is not None
     ), None)
     if deadline is None:
-        deadline = _priority_deadline(first_agenda or now, priority)
+        anchor = now if is_renewal else (first_agenda or now)
+        deadline = _priority_deadline(anchor, priority)
 
     gender = _gender(chat)
     pref_days = _days(chat)
@@ -3484,28 +3711,125 @@ async def _offer_waiting_list(
     await _say(city, citizen, " ".join(parts) + " " + note)
 
 
-def _p2_status(text: str) -> bool | None:
+_LAST_RULES: dict[str, dict[str, bool | None]] = {}
+_P1_ACTIVATED_AT: dict[str, datetime] = {}
+_RULES_PROBED_AT: dict[str, float] = {}
+_RULES_PROBE_INTERVAL = 45.0
+
+
+def _invalidate_world_cache(agent: str) -> None:
+    for key in [k for k in _CACHE if isinstance(k, tuple) and len(k) == 3 and k[0] == agent and k[1] == "ledger-read" and k[2].startswith("world ")]:
+        _invalidate(key)
+    for key, read in list(_BOOKING_READS.items()):
+        if key[0] == agent and key[1].startswith("world "):
+            read.valid_until = 0.0
+            if read.ready.is_set():
+                _BOOKING_READS.pop(key, None)
+
+
+def _parse_rules(text: str) -> dict[str, bool | None]:
+    result: dict[str, bool | None] = {"P1": None, "P2": None, "P3": None}
     if first_word(text) != "rules":
-        return None
+        return result
+    on_vals = {"true", "on", "active", "enabled", "1"}
+    off_vals = {"false", "off", "inactive", "disabled", "0"}
+    lines = text.splitlines()
+    # Parse per-line rule rows first (e.g. "P2 active=false" or "rule id=P2 state=active").
+    for line in lines[1:]:
+        lf = fields_of(line)
+        rule_name = (lf.get("rule") or lf.get("id") or first_word(line)).upper()
+        if rule_name in result:
+            state = (lf.get("active") or lf.get("state") or lf.get("status") or lf.get("enabled") or lf.get(rule_name) or lf.get(rule_name.lower()) or "").lower()
+            if state in on_vals:
+                result[rule_name] = True
+            elif state in off_vals:
+                result[rule_name] = False
     fields = fields_of(text)
-    for key in ("p2", "P2", "cross_asst"):
-        value = fields.get(key, "").lower()
-        if value in {"true", "on", "active", "enabled", "1"}:
-            return True
-        if value in {"false", "off", "inactive", "disabled", "0"}:
-            return False
-    # Some list replies put spaces after separators. Never read a reply
-    # mentioning P2 as inactive without a recognized explicit off flag.
-    if re.search(r"\bP2\b", text, re.IGNORECASE):
-        return True
+    aliases = {
+        "P1": ("p1", "P1", "prescription_validity", "rx_expiry"),
+        "P2": ("p2", "P2", "cross_asst"),
+        "P3": ("p3", "P3", "urgent_reserve"),
+    }
+    for code, keys in aliases.items():
+        if result[code] is not None:
+            continue
+        for key in keys:
+            value = fields.get(key, "").lower()
+            if value in on_vals:
+                result[code] = True
+                break
+            if value in off_vals:
+                result[code] = False
+                break
     for key in ("active", "active_rules", "rules"):
         if key in fields:
-            active = set(re.split(r"[/,|;+]+", fields[key].upper()))
-            if "P2" in active:
+            active = {tok for tok in re.split(r"[/,|;+]+", fields[key].upper()) if tok}
+            known_tokens = {"P1", "P2", "P3", "NONE", "OFF", "NO", "FALSE", "0", "-", "[]"}
+            for code in ("P1", "P2", "P3"):
+                if code in active:
+                    result[code] = True
+                elif result[code] is None and active <= known_tokens:
+                    result[code] = False
+    if text.strip().lower() in {"rules none", "rules no active rules"}:
+        for code in ("P1", "P2", "P3"):
+            if result[code] is None:
+                result[code] = False
+    # Never read an unstructured mention of P2 as inactive without a recognized explicit off flag.
+    if result["P2"] is None and re.search(r"\bP2\b", text, re.IGNORECASE):
+        result["P2"] = True
+    return result
+
+
+def _record_rules(agent: str, text: str) -> dict[str, bool | None]:
+    parsed = _parse_rules(text)
+    prev = _LAST_RULES.get(agent, {})
+    merged = {code: (parsed[code] if parsed[code] is not None else prev.get(code)) for code in ("P1", "P2", "P3")}
+    if parsed["P1"] is True and prev.get("P1") is not True:
+        _P1_ACTIVATED_AT[agent] = datetime.now(timezone.utc)
+    if parsed["P3"] is True and prev.get("P3") is not True:
+        _invalidate_world_cache(agent)
+    _LAST_RULES[agent] = merged
+    return parsed
+
+
+def _p2_status(text: str) -> bool | None:
+    return _parse_rules(text)["P2"]
+
+
+def _prescription_locally_expired(
+    reply: dict[str, str] | None, now: datetime | None, *, p1_active: bool,
+) -> bool:
+    if not reply:
+        return False
+    if reply.get("state", "").lower() == "expired":
+        return True
+    if now is None:
+        return False
+    for key in ("expires_at", "valid_until", "expiry"):
+        exp = _when(reply.get(key, ""))
+        if exp is not None and exp <= now:
+            return True
+    if p1_active:
+        for key in ("issued_at", "created_at"):
+            issued = _when(reply.get(key, ""))
+            if issued is not None and _after_agenda_days(issued, 2) <= now:
                 return True
-            if active <= {"P1", "P3", "NONE", "OFF", "NO", "FALSE", "0", "-", "[]"}:
-                return False
-    return False if text.strip().lower() in {"rules none", "rules no active rules"} else None
+    return False
+
+
+async def _maybe_refresh_rules(city: City, message: Message, *, force: bool = False) -> None:
+    """Non-blocking periodic rules probe (cloud mode or after a rule refusal); never blocks turns."""
+    if not message.need_id:
+        return
+    agent = city.agent_id
+    now = time.monotonic()
+    last = _RULES_PROBED_AT.get(agent, 0.0)
+    if not force and now - last < _RULES_PROBE_INTERVAL:
+        return
+    if force and now - last < 5.0:
+        return
+    _RULES_PROBED_AT[agent] = now
+    await _say(city, LEDGER, "rules")
 
 
 def _rules_after_query(chat: list[Message], agent: str, need_id: str) -> bool | None:
@@ -3526,13 +3850,15 @@ async def _read_p2(city: City, message: Message, chat: list[Message]) -> bool | 
     if not message.need_id:
         return None
     if message.sender == LEDGER and first_word(message.text) == "rules":
-        return _p2_status(message.text)
+        return _record_rules(city.agent_id, message.text)["P2"]
     reply = await _ledger_data(
         city, message.need_id, chat, "rules",
         lambda row: row.sender == LEDGER and first_word(row.text) == "rules",
         ttl=3, timeout=2, refresh=True,
     )
-    return _p2_status(reply.text) if reply is not None else None
+    if reply is None:
+        return None
+    return _record_rules(city.agent_id, reply.text)["P2"]
 
 
 def _latest_cross_question(chat: list[Message], agent: str, citizen: str, need_id: str) -> Message | None:
@@ -3870,6 +4196,60 @@ async def _on_confirm(
         number = offer.get("prescription_number")
         request_id = offer.get("request_id")
         partner_offer_id = offer.get("partner_offer_id")
+        if _is_urgent_reserve(offer) and offer.get("priority") != "U":
+            note = (
+                "That slot is reserved for urgent cases. I am checking for another appointment."
+                if english else "Quello slot è riservato alle urgenze. Cerco subito un’altra opzione."
+            )
+            if not _we(chat, agent, f"offer_id={offer_id}", to=citizen, word="cancel"):
+                await _say(city, citizen, f"cancel offer_id={offer_id} reason=no_availability {note}")
+            _invalidate_world_cache(agent)
+            await _advance(city, message, fixed=fixed)
+            return
+        if number:
+            p1_active = _LAST_RULES.get(agent, {}).get("P1") is True
+            rx_row = next((
+                row for row in reversed(chat)
+                if row.sender == LEDGER and first_word(row.text) == "prescription"
+                and fields_of(row.text).get("prescription_number") == number
+            ), None)
+            rx_reply = fields_of(rx_row.text) if rx_row is not None else None
+            rx_expired = _prescription_locally_expired(rx_reply, now, p1_active=p1_active)
+            if not rx_expired and p1_active:
+                rx_at = _when(rx_row.sent_at) if rx_row is not None else None
+                p1_at = _P1_ACTIVATED_AT.get(agent)
+                stale_under_p1 = (
+                    rx_row is None
+                    or (p1_at is not None and (rx_at is None or rx_at < p1_at))
+                    or (rx_at is not None and datetime.now(timezone.utc) - rx_at > timedelta(seconds=120))
+                )
+                if stale_under_p1:
+                    req = f"prescription prescription_number={number}"
+                    before_rx = {row.msg_id for row in chat}
+
+                    def _fresh_rx(row: Message) -> bool:
+                        return row.msg_id not in before_rx and _prescription_reply([row], number) is not None
+
+                    fresh_chat = await _until(
+                        city, message.need_id, chat, lambda rows: any(map(_fresh_rx, rows)),
+                        accept=_fresh_rx, timeout=1.5, send=partial(_say, city, LEDGER, req),
+                    )
+                    fresh_reply = next((fields_of(row.text) for row in reversed(fresh_chat) if _fresh_rx(row)), None)
+                    rx_expired = _prescription_locally_expired(fresh_reply, now, p1_active=True)
+            if rx_expired:
+                if not _we(chat, agent, f"offer_id={offer_id}", to=citizen, word="cancel"):
+                    note = (
+                        "Your prescription has expired. Please ask your GP to renew it."
+                        if english else "La ricetta è scaduta. Può chiederne il rinnovo al medico di base."
+                    )
+                    await _say(city, citizen, f"cancel offer_id={offer_id} reason=prescription_expired {note}")
+                if not _we(chat, agent, "purpose=prescription_renewal", to=citizen, word="data.request"):
+                    note = (
+                        "The prescription has expired. I can resume your search as soon as your GP renews it."
+                        if english else "La ricetta è scaduta. Riprenderò la ricerca appena il medico di base la rinnova."
+                    )
+                    await _say(city, citizen, f"data.request purpose=prescription_renewal fields=prescription_number {note}")
+                return
         if request_id and not _remote_offer_active(chat, agent, message.need_id, offer):
             if not _we(chat, agent, f"offer_id={offer_id}", to=citizen, word="cancel"):
                 note = (
@@ -4073,6 +4453,11 @@ async def _partner_cancel(
         return
     confirmed = matching[-1]
     offer_id = confirmed.get("local_offer_id") or confirmed.get("offer_id", "")
+    if fields.get("reason") in {"prescription_expired", "rule_p2_no_consent", "no_availability"}:
+        _invalidate_world_cache(city.agent_id)
+        _invalidate(_ledger_cache_key(city, "rules"))
+        if os.environ.get("CITY_ENV") == "cloud":
+            await _maybe_refresh_rules(city, message, force=True)
     if (
         offer_id
         and citizen
@@ -4425,16 +4810,17 @@ async def _on_refused(
     slot = last_hold.get("slot_id")
     if not slot:
         return
-    for procedure in _FACILITY_SERVICES:
-        for page in (1, 2):
-            _invalidate(_ledger_cache_key(city, f"world procedure={procedure} page={page}"))
+    _invalidate_world_cache(agent)
     _invalidate(_ledger_cache_key(city, "agenda"))
     target, _, _ = _booking_of(case, agent, slot)
     offer_id = last_hold.get("offer_id", "")
     request_id = last_hold.get("request_id")
-    if "CONSENT_MISSING" in message.text.upper():
+    refusal_upper = message.text.upper()
+    if any(code in refusal_upper for code in ("CONSENT_MISSING", "PRESCRIPTION_EXPIRED", "NO_CAPACITY", "URGENT_RESERVE", "RULE_P")):
         _invalidate(_ledger_cache_key(city, "rules"))
-    if "CONSENT_MISSING" in message.text.upper() and request_id and target.startswith("agent:"):
+        if os.environ.get("CITY_ENV") == "cloud":
+            await _maybe_refresh_rules(city, message, force=True)
+    if "CONSENT_MISSING" in refusal_upper and request_id and target.startswith("agent:"):
         citizen = last_hold.get("citizen", "")
         if citizen.startswith("citizen:") and offer_id:
             question = _latest_cross_question(chat, agent, citizen, message.need_id)

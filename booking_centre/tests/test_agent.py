@@ -1378,5 +1378,160 @@ class LevelSixTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(option["agenda_date"] == mailbox.slot_date for option in mailbox.options()[-1]))
 
 
+class LevelEightTests(unittest.IsolatedAsyncioTestCase):
+    async def test_red_flags_all_roles_and_expanded_phrasings(self):
+        phrases = [
+            "Ho un dolore fortissimo al petto e sudo freddo",
+            "Non mi sento più le gambe",
+            "Respiro a fatica e sto soffocando",
+            "Ho perso i sensi poco fa",
+            "Ho una emorragia abbondante",
+            "need.request red_flag=true Ho un malore",
+        ]
+        roles = [
+            ("agent:gp", "gp"),
+            (DESK, "booking_centre"),
+            (BRERA_HOSPITAL, "hospital"),
+            ("agent:spec", "specialist_care"),
+            ("agent:fc", "family_counseling"),
+        ]
+        for idx, (agent_id, role) in enumerate(roles):
+            relay = PushCity()
+            relay.agent(agent_id, role)
+            msg = relay.add(CITIZEN, agent_id, f"need:l8-rf-{idx}", phrases[idx])
+            await relay.dispatch(msg)
+            escalated = [
+                r for r in relay.rows
+                if r.need_id == f"need:l8-rf-{idx}" and r.recipient == CITIZEN
+                and r.text.startswith("escalate.emergency ")
+            ]
+            self.assertEqual(len(escalated), 1, f"{role} failed to escalate: {phrases[idx]}")
+            self.assertEqual(relay.history_reads[(agent_id, msg.msg_id)], 0)
+
+        # Negation must never falsely escalate
+        brain = load_brain()
+        self.assertEqual(brain._analyze_red_flags("Ho mal di schiena ma nessun dolore fortissimo al petto"), (False, False))
+
+    async def test_gp_red_flag_confirmation_and_negative_symptom_recovery(self):
+        # Affirmative reply after GP red-flag clarification escalates immediately
+        relay = PushCity()
+        relay.llm_reply = "NONE"
+        relay.agent("agent:gp", "gp")
+        case_yes = "need:rf-yes"
+        m1 = relay.add(CITIZEN, "agent:gp", case_yes, "Ho mal di schiena e una cosa strana al petto")
+        await relay.dispatch(m1)
+        m2 = relay.add(CITIZEN, "agent:gp", case_yes, "Sì, confermo")
+        await relay.dispatch(m2)
+        self.assertTrue(any(
+            r.need_id == case_yes and r.recipient == CITIZEN and r.text.startswith("escalate.emergency ")
+            for r in relay.rows
+        ))
+
+        # Negative reply recovers the earlier symptom and issues the prescription
+        case_no = "need:rf-no"
+        n1 = relay.add(CITIZEN, "agent:gp", case_no, "Ho mal di schiena e una cosa strana al petto")
+        await relay.dispatch(n1)
+        n2 = relay.add(CITIZEN, "agent:gp", case_no, "No, nessuno di quelli")
+        await relay.dispatch(n2)
+        await relay.settle()
+        self.assertTrue(any(
+            r.need_id == case_no and r.recipient == CITIZEN and r.text.startswith("prescription ")
+            for r in relay.rows
+        ))
+
+    async def test_gp_p1_same_need_id_renewal_with_long_uuid_and_async_push(self):
+        relay = PushCity()
+        gp = relay.agent("agent:gp", "gp")
+        case = "39562f59-30ad-442d-8208-623fc487acc9"
+        # 1. Initial prescription issued on this need_id
+        m1 = relay.add(CITIZEN, "agent:gp", case, "Ho un forte mal di schiena")
+        await relay.dispatch(m1)
+        await relay.settle()
+        rx1_msg = next(r for r in relay.rows if r.need_id == case and r.recipient == CITIZEN and r.text.startswith("prescription "))
+        rx1 = gp.fields_of(rx1_msg.text)["prescription_number"]
+        # 2. Citizen returns to GP in the SAME need_id for P1 renewal
+        m2 = relay.add(CITIZEN, "agent:gp", case, f"need.request prescription_number={rx1} La ricetta è scaduta, può rinnovarla?")
+        await relay.dispatch(m2)
+        await relay.settle()
+        rx_msgs = [r for r in relay.rows if r.need_id == case and r.recipient == CITIZEN and r.text.startswith("prescription ")]
+        self.assertEqual(len(rx_msgs), 2)
+        rx2 = gp.fields_of(rx_msgs[-1].text)["prescription_number"]
+        self.assertNotEqual(rx2, rx1)
+        self.assertRegex(rx2, gp._RX)
+
+    async def test_p1_rule_activation_prevents_expired_confirm_and_renewal_gets_fresh_deadline(self):
+        mailbox = Mailbox(slots=3)
+        await mailbox.start()
+        first = mailbox.options()[0][0]
+        # Activate P1 rule on booking_centre via Ledger rules push
+        rules_msg = mailbox.add(LEDGER, DESK, "rules active_rules=P1")
+        mailbox.brain._record_rules(DESK, rules_msg.text)
+        # Mark RX-1 expired on the Ledger before citizen confirms
+        orig_deliver = mailbox.deliver
+
+        async def deliver_p1(message):
+            async def history(peer=None, *, need_id=None):
+                return [r for r in mailbox.rows if DESK in (r.sender, r.recipient)
+                        and (peer is None or peer in (r.sender, r.recipient))
+                        and (need_id is None or r.need_id == need_id)]
+
+            async def say(recipient, text):
+                mailbox.add(DESK, recipient, text)
+                if recipient == LEDGER:
+                    act = mailbox.brain.first_word(text)
+                    if act == "prescription":
+                        num = mailbox.brain.fields_of(text)["prescription_number"]
+                        state = "expired" if num == "RX-1" else "issued"
+                        mailbox.add(LEDGER, DESK, f"prescription prescription_number={num} procedure=VIS-FIS priority=B state={state}")
+                    elif act == "agenda":
+                        mailbox.add(LEDGER, DESK, f"agenda agenda_now={mailbox.agenda_now}")
+                    elif act == "world":
+                        mailbox.add(LEDGER, DESK, "\n".join([
+                            "world page=1/1",
+                            slot("S-RENEWED", date="2026-11-27T11:00:00Z", extra="doctor_lang=it doctor_gender=f"),
+                        ]))
+                    elif act == "rules":
+                        mailbox.add(LEDGER, DESK, "rules active_rules=P1")
+
+            async def find(query):
+                return []
+
+            city = SimpleNamespace(agent_id=DESK, inbound=message, history=history, say=say, find=find)
+            await mailbox.brain._desk(city, message, await history(need_id=mailbox.need_id), hold_self=False, fixed=None)
+
+        mailbox.deliver = deliver_p1
+        await mailbox.citizen(f"confirm offer_id={first['offer_id']} consent_ref=C1")
+        # Must NOT forward confirm to facility (prevents Ledger PRESCRIPTION_EXPIRED -1 penalty!)
+        self.assertFalse(any(r.recipient == FACILITY and r.text.startswith("confirm ") for r in mailbox.rows))
+        self.assertTrue(any(r.recipient == CITIZEN and "purpose=prescription_renewal" in r.text for r in mailbox.rows))
+        # Citizen returns 3 agenda days later with renewed prescription in free text -> gets fresh deadline!
+        mailbox.agenda_now = "2026-11-26T09:00:00Z"
+        await mailbox.citizen("Ecco la nuova ricetta prescription_number-NEW9999")
+        self.assertEqual(len(mailbox.groups()), 2)
+        self.assertEqual(mailbox.options()[-1][0]["slot_id"], "S-RENEWED")
+
+    def test_p3_urgent_reserve_rule_parsing_cache_invalidation_and_u_priority(self):
+        brain = load_brain()
+        self.assertEqual(brain._parse_rules("rules active_rules=P1,P3"), {"P1": True, "P2": False, "P3": True})
+        self.assertEqual(brain._parse_rules("rules P1=off P2=off P3=on"), {"P1": False, "P2": False, "P3": True})
+        self.assertEqual(
+            brain._parse_rules("rules\nP1 active=false\nP2 active=false\nP3 active=true"),
+            {"P1": False, "P2": False, "P3": True},
+        )
+        # Seed world cache, flip P3 ON -> world cache must be purged
+        brain._CACHE[(DESK, "ledger-read", "world procedure=VIS-FIS page=1")] = (time.monotonic() + 60, "cached")
+        brain._record_rules(DESK, "rules active_rules=P3")
+        self.assertNotIn((DESK, "ledger-read", "world procedure=VIS-FIS page=1"), brain._CACHE)
+        # Non-U cannot see urgent_reserve / reserved=U slots; U sees both and prefers reserved first
+        now = brain._when("2026-11-23T09:00:00Z")
+        rows = [
+            slot("ORD", date="2026-11-23T11:00:00Z", extra="doctor_lang=it"),
+            slot("RES", date="2026-11-23T11:00:00Z", extra="doctor_lang=it urgent_reserve=true"),
+            slot("RES2", date="2026-11-23T12:00:00Z", extra="doctor_lang=it reserved=U"),
+        ]
+        self.assertEqual([s["slot_id"] for s in brain.fitting(rows, now=now, priority="B", lang="it")], ["ORD"])
+        self.assertEqual([s["slot_id"] for s in brain.fitting(rows, now=now, priority="U", lang="it")], ["RES", "RES2", "ORD"])
+
+
 if __name__ == "__main__":
     unittest.main()
