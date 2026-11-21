@@ -1,7 +1,7 @@
 agent_id: agent:ndrnnjwxttmb
 team: team:cmdccmdv
 name: hospital
-version: 1.0.6
+version: 1.0.8
 cap_versions:
   - "1.0"
 profiles:
