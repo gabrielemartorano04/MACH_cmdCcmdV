@@ -1,7 +1,7 @@
 agent_id: agent:fjmvabg58gh0
 team: team:cmdccmdv
 name: specialist
-version: 1.0.13
+version: 1.0.14
 cap_versions:
   - "1.0"
 profiles:
