@@ -1,11 +1,7 @@
 agent_id: agent:ndrnnjwxttmb
 team: team:cmdccmdv
 name: hospital
-<<<<<<< Updated upstream
-version: 1.0.7
-=======
 version: 1.0.6
->>>>>>> Stashed changes
 cap_versions:
   - "1.0"
 profiles:
