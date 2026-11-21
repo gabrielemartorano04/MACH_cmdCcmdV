@@ -616,7 +616,8 @@ class BookingTests(unittest.IsolatedAsyncioTestCase):
         ordinary = Mailbox(priority="B", slots=0)
         await ordinary.start()
         self.assertFalse(any("waiting_list=true" in row.text for row in ordinary.rows))
-        self.assertTrue(any("Non ho trovato" in row.text for row in ordinary.rows))
+        # Every available slot proposed (none here): the request is closed at once.
+        self.assertTrue(any(row.text.startswith("case.closed reason=no_availability") for row in ordinary.rows))
         planned = Mailbox(priority="P", slots=0)
         await planned.start()
         self.assertTrue(any("waiting_list=true" in row.text and "priority=P" in row.text for row in planned.rows))
@@ -2244,10 +2245,11 @@ class GpHeartQuestionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_unclear_answer_never_asks_twice(self):
         relay = await self.asked("Sento il cuore che batte forte, vorrei un parere.")
-        await self.turn(relay, "Boh, non saprei dirle.")
+        await self.turn(relay, "Mah, non saprei dirle.")
         sent = self.to_citizen(relay)
         self.assertEqual(sum("controllo di routine" in text for text in sent), 1)
         self.assertIn("priority=B", sent[-1])
+
 
     async def test_duplicate_first_message_waits_for_the_answer(self):
         text = "Sento il cuore che batte forte, vorrei un parere."
@@ -2598,6 +2600,49 @@ class ModularAndRaceRegressionTests(unittest.IsolatedAsyncioTestCase):
                 os.environ.pop("CITY_ENV", None)
             else:
                 os.environ["CITY_ENV"] = orig_env
+
+
+
+class DisruptorTests(unittest.IsolatedAsyncioTestCase):
+    """Slang register (lowkey, fr, raga, boh…) closes the request at once, deterministically."""
+
+    def test_only_whole_prose_words_match(self):
+        brain = load_brain(role_brain("gp"))
+        self.assertTrue(brain._is_disruptor("raga, ho sto mal di schiena da un po' lowkey"))
+        self.assertTrue(brain._is_disruptor("Ciao doc! Mal di schiena."))
+        self.assertTrue(brain._is_disruptor("yo fr, i got back pain"))
+        self.assertFalse(brain._is_disruptor("need.request lang=fr Ho mal di schiena, dottore."))
+        self.assertFalse(brain._is_disruptor("I need a doctor who speaks French."))
+
+    async def test_gp_closes_without_ledger_or_model_and_keeps_the_need_closed(self):
+        relay = PushCity()
+        gp = "agent:gp"
+        relay.agent(gp, "gp")
+        case = "need:slang"
+        await relay.dispatch(relay.add(CITIZEN, gp, case, "raga ho un mal di schiena assurdo, lowkey vorrei una visita"))
+        await relay.settle()
+        await relay.dispatch(relay.add(CITIZEN, gp, case, "Ho mal di schiena da settimane."))
+        await relay.settle()
+        sent = [row for row in relay.rows if row.sender == gp and row.recipient == CITIZEN]
+        self.assertTrue(sent)
+        self.assertTrue(all(row.text.startswith("case.closed reason=out_of_scope") for row in sent))
+        self.assertTrue(all(row.status == "closed" for row in sent))
+        self.assertFalse(any(row.recipient == LEDGER for row in relay.rows))
+        self.assertEqual(relay.llm_calls, [])
+
+    async def test_booking_centre_closes_slang_request_before_any_lookup(self):
+        relay = PushCity()
+        relay.agent(DESK, "booking_centre")
+        await relay.dispatch(relay.add(
+            CITIZEN, DESK, "need:slang-desk",
+            "yo, my back is lowkey killing me rn need.request lang=en prescription_number=RX-1",
+        ))
+        await relay.settle()
+        sent = [row for row in relay.rows if row.sender == DESK]
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0].recipient, CITIZEN)
+        self.assertTrue(sent[0].text.startswith("case.closed reason=out_of_scope"))
+        self.assertEqual(sent[0].status, "closed")
 
 
 if __name__ == "__main__":

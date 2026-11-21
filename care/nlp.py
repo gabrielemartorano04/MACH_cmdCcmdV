@@ -267,6 +267,20 @@ def _prose_of(text: str) -> str:
     )
 
 
+# Slang register the team treats as a disruptor (team decision, 21/11): the request is closed at once.
+# Whole words of the citizen's prose only, so key=value tokens (lang=fr, doctor ids) never match.
+_DISRUPTOR_WORDS = frozenset({
+    "lowkey", "highkey", "fr", "frfr", "doc", "raga", "boh", "bro", "bruh", "yo", "vibe", "vibes",
+    "ngl", "tbh", "idk", "rn", "sus", "slay", "cringe", "lol", "xd",
+})
+
+
+def _is_disruptor(text: str) -> bool:
+    return not _DISRUPTOR_WORDS.isdisjoint(
+        word.lower() for word in re.split(r"[^\w]+", _prose_of(text or "")) if word
+    )
+
+
 def _prose_language(text: str) -> str | None:
     prose = _prose_of(text)
     if not prose:

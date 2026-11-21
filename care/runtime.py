@@ -77,6 +77,12 @@ async def main(need: Need, city: City) -> None:
     ):
         await _send_emergency(city, message, [message])
         return
+    # Deterministic, before any history read, Ledger call or model: a queued disruptor costs one message.
+    if role in {"gp", "booking_centre"} and message.sender.startswith("citizen:") and (
+        (city.agent_id, message.need_id or message.msg_id) in _CLOSED_DISRUPTORS or _is_disruptor(message.text)
+    ):
+        await _close_disruptor(city, message)
+        return
     if _is_clinical_request(text):
         raise OutOfScope()
     street = _own_street(city)
@@ -94,6 +100,31 @@ async def main(need: Need, city: City) -> None:
     key = (city.agent_id, message.need_id or message.msg_id)
     async with _case_gate(_TURN_GATES, key):
         await handle(role, city, message, await _case_history(city, message))
+
+
+_CLOSED_DISRUPTORS: OrderedDict[tuple[str, str], None] = OrderedDict()
+
+
+async def _close_disruptor(city: City, message: Message) -> None:
+    """Close a disruptor's request at once; later messages of the same need get the same answer."""
+    key = (city.agent_id, message.need_id or message.msg_id)
+    _CLOSED_DISRUPTORS[key] = None
+    _CLOSED_DISRUPTORS.move_to_end(key)
+    if len(_CLOSED_DISRUPTORS) > _SENT_NEEDS:
+        _CLOSED_DISRUPTORS.popitem(last=False)
+    note = (
+        "This request is closed." if _is_english(_prose_of(message.text or ""))
+        else "Questa richiesta è chiusa."
+    )
+    await _say(
+        city, message.sender, f"case.closed reason=out_of_scope {note}",
+        status="closed", delivery_key="case.closed:out_of_scope",
+    )
+
+
+def _closed_as_disruptor(chat: list[Message], agent: str, citizen: str) -> bool:
+    """Another replica already closed this need as a disruptor."""
+    return _we(chat, agent, "reason=out_of_scope", to=citizen, word="case.closed")
 
 
 def _asks_address(message: Message) -> bool:
@@ -205,6 +236,9 @@ async def _confirmed_red_flag(city: City, message: Message, chat: list[Message])
 
 async def handle(role: str, city: City, message: Message, chat: list[Message]) -> None:
     if await _confirmed_red_flag(city, message, chat):
+        return
+    if role == "gp" and message.sender.startswith("citizen:") and _closed_as_disruptor(chat, city.agent_id, message.sender):
+        await _close_disruptor(city, message)
         return
     if role == "gp":
         await _gp(city, message, chat)

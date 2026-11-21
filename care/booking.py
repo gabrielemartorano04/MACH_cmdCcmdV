@@ -1486,6 +1486,10 @@ async def _advance_alone(
     citizen = _citizen(chat)
     if citizen is None:
         return
+    if _closed_as_disruptor(chat, agent, citizen):
+        if message.sender == citizen:
+            await _close_disruptor(city, message)
+        return
     english = _reply_english(chat)
     doctor_language, ambiguous_language = _doctor_language(chat)
     _learn_language_refusals(chat, agent, citizen, doctor_language)
@@ -2004,37 +2008,40 @@ def _current_citizen_receipt(city: City, message: Message, chat: list[Message]) 
     return None
 
 
-async def _booking_notice(city: City, chat: list[Message], citizen: str, note: str) -> None:
+async def _booking_notice(
+    city: City, chat: list[Message], citizen: str, note: str, *, status: str | None = None,
+) -> None:
     previous = next((
         row for row in reversed(chat)
         if row.sender == city.agent_id and row.recipient == citizen and row.text == note
     ), None)
     if previous is None:
-        await _say(city, citizen, note)
+        await _say(city, citizen, note, status=status)
     elif city.inbound is not None and city.inbound.sender == citizen and _is_late_retry(city.inbound, previous):
-        await _say(city, citizen, note, delivery_key=f"booking.notice:{city.inbound.msg_id}")
+        await _say(city, citizen, note, delivery_key=f"booking.notice:{city.inbound.msg_id}", status=status)
 
 
 async def _offer_outcome(
     city: City, chat: list[Message], citizen: str, *, limit: bool,
 ) -> None:
-    if _reply_english(chat):
+    if limit:
+        # Valid offers are still open: the citizen can confirm one of the latest group.
         note = (
             "I understand how important this visit is. I have already sent three groups of options; "
             "you can still confirm any valid offer from the latest group."
-            if limit else
-            "I checked availability across facilities, and no further slot currently matches all constraints. "
-            "Please let me know if your preferred days, doctor, or language can be adjusted."
-        )
-    else:
-        note = (
+            if _reply_english(chat) else
             "Capisco l’importanza della visita. Ho già inviato tre gruppi di proposte: "
             "può ancora confermare un’offerta valida dell’ultimo gruppo."
-            if limit else
-            "Non ho trovato altri appuntamenti compatibili con tutti i vincoli al momento. "
-            "Mi indichi pure se può modificare giorni, medico o lingua preferiti."
         )
-    await _booking_notice(city, chat, citizen, note)
+        await _booking_notice(city, chat, citizen, note)
+        return
+    # Every available slot has been proposed: close now so the journey ends instead of waiting for retries.
+    note = (
+        "I checked availability across facilities and no further appointment is available, so I am closing this request."
+        if _reply_english(chat) else
+        "Ho verificato la disponibilità in tutte le strutture e non ci sono altri appuntamenti: chiudo la richiesta."
+    )
+    await _booking_notice(city, chat, citizen, f"case.closed reason=no_availability {note}", status="closed")
 
 
 async def _offer_waiting_list(
