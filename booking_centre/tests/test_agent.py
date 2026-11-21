@@ -37,7 +37,7 @@ class MatchingTests(unittest.TestCase):
 
     def fit(self, rows, **kwargs):
         defaults = {
-            "now": self.brain._when("2026-11-20T09:00:00Z"),
+            "now": self.brain._when("2026-11-23T08:00:00Z"),
             "priority": "B",
             "lang": "",
         }
@@ -75,9 +75,34 @@ class MatchingTests(unittest.TestCase):
         )
         self.assertEqual(local["slot_id"], "local")
         self.assertEqual(local["doctor_gender"], "f")
-        self.assertEqual(other["language_unverified"], "true")
+        # Same doctors in every ASST: a partner h1 speaks English (verified in race).
+        self.assertNotIn("language_unverified", other)
         self.assertEqual(other["gender_unverified"], "true")
         self.assertEqual(self.fit([slot("A", "asst-brera-h2")], lang="en"), [])
+        self.assertEqual(self.fit([slot("B", "asst-other-h2")], lang="en"), [])
+
+    def test_rare_language_only_h3_and_learns_from_refusals(self):
+        rows = [slot("h1", "asst-x-h1"), slot("h3x", "asst-x-h3"), slot("h3y", "asst-y-h3")]
+        self.assertEqual([o["slot_id"] for o in self.fit(rows, lang="tr")], ["h3x", "h3y"])
+        brain = self.brain
+        agent, citizen = "agent:booking", "citizen:example"
+        chat = [
+            Message("chat", agent, "o1", need_id="n", recipient=citizen,
+                    body={"text": "offer offer_id=of-1 slot_id=h3x doctor_id=asst-x-h3 facility=agent:x procedure=VIS-FIS"}),
+            Message("chat", citizen, "c1", need_id="n", recipient=agent,
+                    body={"text": "I need someone who speaks my language. cancel offer_id=of-1 reason=lang"}),
+        ]
+        brain._learn_language_refusals(chat, agent, citizen, "tr")
+        self.assertEqual([o["slot_id"] for o in self.fit(rows, lang="tr")], ["h3y"])
+        self.assertEqual(len(self.fit(rows, lang="it")), 3)
+        chat.append(Message("chat", agent, "o2", need_id="n", recipient=citizen,
+                            body={"text": "offer offer_id=of-2 slot_id=h3y doctor_id=asst-y-h3 facility=agent:y procedure=VIS-FIS"}))
+        chat.append(Message("chat", citizen, "c2", need_id="n", recipient=agent,
+                            body={"text": "confirm offer_id=of-2 consent_ref=C2"}))
+        brain._learn_language_refusals(chat, agent, citizen, "tr")
+        verified = self.fit(rows, lang="tr")
+        self.assertEqual(verified[0]["slot_id"], "h3y")
+        self.assertNotIn("language_unverified", verified[0])
 
     def test_only_exact_doctor_gets_rare_language(self):
         rows = [
@@ -135,11 +160,14 @@ class MatchingTests(unittest.TestCase):
             for slot_id, date in dates.items()
         ]
 
-        def ids(priority):
-            return {option["slot_id"] for option in self.fit(rows, priority=priority)}
+        friday = self.brain._when("2026-11-20T09:00:00Z")
 
-        self.assertEqual(ids("B"), {"fri", "mon", "tue"})
-        self.assertEqual(ids("D"), {"fri", "mon", "tue", "too-late-b", "next-fri"})
+        def ids(priority):
+            return {option["slot_id"] for option in self.fit(rows, priority=priority, now=friday)}
+
+        # Calendar-day deadlines, as the citizen checks them (reason=deadline seen in race).
+        self.assertEqual(ids("B"), {"fri"})
+        self.assertEqual(ids("D"), {"fri", "mon", "tue", "too-late-b"})
         self.assertEqual(ids("U"), {"fri", "reserved"})
 
 
@@ -150,6 +178,8 @@ class Mailbox:
         self.rows = []
         self.slots = slots
         self.remote = False
+        self.p2 = False
+        self.slot_date = "2026-11-23T11:00:00Z"
         self.pause_world = False
         self.restart()
 
@@ -189,13 +219,15 @@ class Mailbox:
                 reply = f"prescription prescription_number=RX-1 procedure=VIS-FIS priority={self.priority} state=issued"
             elif act == "agenda":
                 reply = "agenda agenda_now=2026-11-23T09:00:00Z"
+            elif act == "rules":
+                reply = "rules active_rules=P2" if self.p2 else "rules active_rules=none"
             elif act == "world":
                 if self.pause_world:
                     return
                 reply = "\n".join(
                     ["world page=1/1"]
                     + [
-                        slot(f"S{i}", extra="doctor_lang=it doctor_gender=f")
+                        slot(f"S{i}", date=self.slot_date, extra="doctor_lang=it doctor_gender=f")
                         for i in range(1, self.slots + 1)
                     ]
                 )
@@ -315,6 +347,7 @@ class BookingTests(unittest.IsolatedAsyncioTestCase):
     async def test_remote_requires_consent_and_refusal_allows_a_local_alternative(self):
         mailbox = Mailbox(slots=0)
         mailbox.remote = True
+        mailbox.p2 = True
         await mailbox.start()
         option = await mailbox.confirm_latest()
         self.assertEqual(option["facility"], "agent:partner")
@@ -327,9 +360,20 @@ class BookingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(mailbox.groups()), 2)
         self.assertEqual({opt["facility"] for opt in mailbox.options()[-1]}, {FACILITY})
 
+    async def test_remote_without_p2_books_without_consent_question(self):
+        mailbox = Mailbox(slots=0)
+        mailbox.remote = True
+        await mailbox.start()
+        option = await mailbox.confirm_latest()
+        self.assertEqual(option["facility"], "agent:partner")
+        self.assertFalse(any(row.text.startswith("consent purpose=cross_asst") for row in mailbox.rows))
+        forwarded = [row for row in mailbox.rows if row.recipient == "agent:partner" and row.text.startswith("confirm ")]
+        self.assertEqual(len(forwarded), 1)
+
     async def test_remote_consent_and_receipt(self):
         mailbox = Mailbox(slots=0)
         mailbox.remote = True
+        mailbox.p2 = True
         await mailbox.start()
         option = await mailbox.confirm_latest()
         await mailbox.citizen(f"consent purpose=cross_asst offer_id={option['offer_id']} consent_ref=CROSS-1")
@@ -342,6 +386,32 @@ class BookingTests(unittest.IsolatedAsyncioTestCase):
         )
         await mailbox.deliver(receipt)
         self.assertTrue(any(row.recipient == CITIZEN and row.text.startswith("booking.receipt ") for row in mailbox.rows))
+
+    async def test_relaxed_alternative_once_when_nothing_within_deadline(self):
+        mailbox = Mailbox(priority="B", slots=2)
+        mailbox.slot_date = "2026-11-27T11:00:00Z"  # Friday: after the B deadline (Wednesday 09:00)
+        await mailbox.start()
+        relaxed = [row for row in mailbox.rows if row.recipient == CITIZEN and row.text.startswith("offer")]
+        self.assertEqual(len(relaxed), 1)
+        self.assertIn("relaxed=true", relaxed[0].text.split())
+        self.assertFalse(any("Non ho trovato" in row.text for row in mailbox.rows))
+
+    async def test_facility_resends_booking_data_to_a_citizen_question(self):
+        brain = load_brain()
+        rows = [
+            Message("chat", LEDGER, "m1", need_id="n1", recipient=FACILITY,
+                    body={"text": "committed booking_id=BK-1 ledger_ref=LR-1 hold_id=H1"}),
+            Message("chat", CITIZEN, "m2", need_id="n1", recipient=FACILITY, body={"text": "Which ledger_ref?"}),
+        ]
+        sent = []
+
+        async def say(recipient, text):
+            sent.append((recipient, text))
+
+        city = SimpleNamespace(agent_id=FACILITY, inbound=rows[1], say=say)
+        self.assertTrue(await brain._facility_reminder(city, rows[1], rows))
+        self.assertEqual(sent[0][0], CITIZEN)
+        self.assertIn("ledger_ref=LR-1", sent[0][1].split())
 
     async def test_no_waiting_list_outside_p(self):
         ordinary = Mailbox(priority="B", slots=0)

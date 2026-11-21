@@ -45,7 +45,7 @@ async def main() -> None:
     check("medici h3 lingua rara", api.medici.parla("asst-brera-h3", "fa") is True)
     check("medici sconosciuto", api.medici.parla("asst-x-z9", "en") is None)
     thursday = datetime(2026, 11, 12, 17, 34, tzinfo=timezone.utc)
-    check("agenda B da giovedì -> lunedì", api.agenda.scadenza(thursday, "B").strftime("%a") == "Mon",
+    check("agenda B da giovedì -> sabato (calendario)", api.agenda.scadenza(thursday, "B").strftime("%a") == "Sat",
           api.agenda.scadenza(thursday, "B"))
     check("agenda P", api.agenda.scadenza(thursday, "P") is None)
     print("\nTUTTO OK" if ok else "\nQUALCOSA NON VA")

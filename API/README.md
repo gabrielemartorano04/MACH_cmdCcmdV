@@ -38,7 +38,7 @@ import api  # noqa: E402
 | `await api.strutture.trova(city, agent_id, servizio)` | indirizzo, lat, lon della struttura | Index della città | centro prenotazioni |
 | `api.medici.parla(doctor_id, "en")` | `True` / `False` / `None` (sconosciuto) | registro della nostra ASST | centro prenotazioni |
 | `api.medici.lingue(doctor_id)`, `api.medici.genere(doctor_id)` | lingue e genere del medico | registro della nostra ASST | centro prenotazioni |
-| `api.agenda.scadenza(now, "B")` | ultimo istante utile, **senza weekend** | regole del kit | centro prenotazioni |
+| `api.agenda.scadenza(now, "B")` | ultimo istante utile, in **giorni di calendario** (come il cittadino) | regole del kit | centro prenotazioni |
 | `api.agenda.finestra_checkin(at)` | «08:00–13:00» o «13:00–18:00» | regole del kit | centro, strutture |
 
 ## Regole da rispettare
