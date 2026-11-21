@@ -2410,6 +2410,117 @@ class ModularAndRaceRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(sent[0].startswith("prescription "))
         self.assertIn("procedure=VIS-FIS", sent[0])
 
+    async def test_refused_world_schema_invalid_unblocks_waiting_cases_and_caps_pages(self):
+        relay = PushCity()
+        desk = relay.agent(DESK, "booking_centre")
+        case1 = "need:schema-page-1"
+        orig_answer = relay.answer
+
+        async def shrinking_world(request):
+            if request.text == "world procedure=VIS-FIS page=1":
+                await relay.dispatch(relay.add(
+                    LEDGER, DESK, request.need_id,
+                    "world procedure=VIS-FIS page=1/4\n"
+                    f"slot_id=S-P1 facility={FACILITY} doctor_id=asst-brera-h2 procedure=VIS-FIS "
+                    "agenda_date=2026-11-23T14:00:00Z doctor_lang=it doctor_gender=m free=1",
+                ))
+                return
+            if request.text in {"world procedure=VIS-FIS page=2", "world procedure=VIS-FIS page=3"}:
+                p = request.text.rsplit("page=", 1)[1]
+                await relay.dispatch(relay.add(
+                    LEDGER, DESK, request.need_id,
+                    f"world procedure=VIS-FIS page={p}/3\n"
+                    f"slot_id=S-P{p} facility={FACILITY} doctor_id=asst-brera-h1 procedure=VIS-FIS "
+                    f"agenda_date=2026-11-24T1{p}:00:00Z doctor_lang=it/en doctor_gender=f free=1",
+                ))
+                return
+            if request.text == "world procedure=VIS-FIS page=4":
+                await relay.dispatch(relay.add(
+                    LEDGER, DESK, request.need_id,
+                    "refused world code=SCHEMA_INVALID detail=page is 1 to 3",
+                ))
+                return
+            await orig_answer(request)
+
+        relay.answer = shrinking_world
+        await relay.dispatch(relay.add(CITIZEN, DESK, case1, "need.request prescription_number=RX-1"))
+        await relay.settle()
+        offers = [
+            r for r in relay.rows
+            if r.sender == DESK and r.recipient == CITIZEN and r.need_id == case1 and r.text.startswith("offer ")
+        ]
+        self.assertEqual(len(offers), 1)
+        self.assertEqual(desk._known_world_max_page(DESK, "VIS-FIS"), 3)
+        self.assertFalse(any(k[1] == case1 for k in desk._BOOKING_DEFERRED))
+
+    async def test_rare_language_zero_local_slots_sends_tiered_relaxed_offer_instead_of_silence(self):
+        mailbox = Mailbox(priority="B", slots=2)
+        await mailbox.citizen("need.request prescription_number=RX-1 lang=ar Cerco medico che parla arabo.")
+        relaxed = [
+            row for row in mailbox.rows
+            if row.sender == DESK and row.recipient == CITIZEN and row.text.startswith("offer ")
+        ]
+        self.assertEqual(len(relaxed), 1)
+        self.assertIn("relaxed=true", relaxed[0].text.split())
+        self.assertIn("bookable=false", relaxed[0].text.split())
+
+    async def test_unmatched_ledger_push_on_deferred_case_never_deadlocks_in_cloud(self):
+        import os
+
+        relay = PushCity()
+        desk = relay.agent(DESK, "booking_centre")
+        case = "need:split-brain"
+        orig_env = os.environ.get("CITY_ENV")
+        os.environ["CITY_ENV"] = "cloud"
+        try:
+            # Put a fake stale deferred read in _BOOKING_DEFERRED to simulate Pod A waiting on an
+            # old read while Pod B already processed the previous step and a new push arrives.
+            req = relay.add(CITIZEN, DESK, case, "need.request prescription_number=RX-1")
+            dummy_city = SimpleNamespace(agent_id=DESK, inbound=req)
+            stale_work = desk._BookingWork(dummy_city, req)
+            stale_read = desk._BookingRead(case, lambda r: False, ttl=0, request="world procedure=VIS-FIS page=9")
+            stale_work.waiting.add(stale_read)
+            desk._BOOKING_DEFERRED[(DESK, case)] = stale_work
+            # Deliver an unmatched prescription push for the same case: must NOT drop it!
+            rx_push = relay.add(
+                LEDGER, DESK, case,
+                "prescription prescription_number=RX-1 procedure=VIS-FIS priority=B state=issued",
+            )
+            await relay.dispatch(rx_push)
+            await relay.settle()
+            offers = [
+                r for r in relay.rows
+                if r.sender == DESK and r.recipient == CITIZEN and r.need_id == case and r.text.startswith("offer ")
+            ]
+            self.assertEqual(len(offers), 1)
+        finally:
+            if orig_env is None:
+                os.environ.pop("CITY_ENV", None)
+            else:
+                os.environ["CITY_ENV"] = orig_env
+
+    def test_cloud_survival_runway_ranks_later_safe_slots_above_soon_to_expire(self):
+        import os
+
+        brain = load_brain()
+        orig_env = os.environ.get("CITY_ENV")
+        os.environ["CITY_ENV"] = "cloud"
+        try:
+            now = datetime(2026, 11, 23, 8, 0, tzinfo=timezone.utc)
+            lines = [
+                f"slot_id=S-SOON facility={FACILITY} doctor_id=asst-brera-h1 procedure=VIS-FIS "
+                "agenda_date=2026-11-23T10:00:00Z doctor_lang=it/en doctor_gender=f free=1",
+                f"slot_id=S-SAFE facility={FACILITY} doctor_id=asst-brera-h1 procedure=VIS-FIS "
+                "agenda_date=2026-11-24T10:00:00Z doctor_lang=it/en doctor_gender=f free=1",
+            ]
+            ranked = brain.fitting(lines, now=now, priority="D", lang="it", procedure="VIS-FIS")
+            self.assertEqual([s["slot_id"] for s in ranked], ["S-SAFE", "S-SOON"])
+        finally:
+            if orig_env is None:
+                os.environ.pop("CITY_ENV", None)
+            else:
+                os.environ["CITY_ENV"] = orig_env
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -56,18 +56,26 @@ async def _answer_partner_search(
                 pass
             scoped_missing = scoped is None
         fetched_pages: set[int] = set()
+        lost = _lost_slots(agent)
         for _ in range(_MAX_PAGE if scoped is None and not stale else 0):
             slot_pages = _all_slot_pages(chat)
             page_nums = [_page(p) for p in slot_pages]
             fetched_pages.update(p for p, _ in page_nums)
-            total = max((t for _, t in page_nums), default=1)
+            latest_totals = [t for p, t in page_nums if p == 1]
+            total = latest_totals[-1] if latest_totals else max((t for _, t in page_nums), default=1)
+            known_max = _known_world_max_page(agent, procedure)
+            if known_max is not None:
+                total = min(total, known_max)
             lines = [line for page in slot_pages for line in page.splitlines()]
-            slots = fitting(
-                lines, now=now, priority=priority, lang=criteria.get("lang", ""),
-                procedure=procedure, facility=agent, doctors=_world_doctors(chat),
-                facilities=_world_facilities(chat), wheelchair=criteria.get("wheelchair") == "true",
-                deadline=deadline, min_lead=min_lead,
-            )
+            slots = [
+                slot for slot in fitting(
+                    lines, now=now, priority=priority, lang=criteria.get("lang", ""),
+                    procedure=procedure, facility=agent, doctors=_world_doctors(chat),
+                    facilities=_world_facilities(chat), wheelchair=criteria.get("wheelchair") == "true",
+                    deadline=deadline, min_lead=min_lead,
+                )
+                if slot["slot_id"] not in lost
+            ]
             verified = [slot for slot in slots if slot.get("language_unverified") != "true"]
             if len(verified) >= _OFFER_LIMIT:
                 break
@@ -86,11 +94,14 @@ async def _answer_partner_search(
             gender=None, facility=agent, wheelchair=criteria.get("wheelchair") == "true",
         )
         doctors = _world_doctors(chat)
-        slots = fitting(
-            lines, now=_agenda_now(chat) or now, priority=priority, lang=criteria.get("lang", ""),
-            procedure=procedure, facility=agent, doctors=doctors, facilities=_world_facilities(chat),
-            wheelchair=criteria.get("wheelchair") == "true", deadline=deadline, min_lead=min_lead,
-        )
+        slots = [
+            slot for slot in fitting(
+                lines, now=_agenda_now(chat) or now, priority=priority, lang=criteria.get("lang", ""),
+                procedure=procedure, facility=agent, doctors=doctors, facilities=_world_facilities(chat),
+                wheelchair=criteria.get("wheelchair") == "true", deadline=deadline, min_lead=min_lead,
+            )
+            if slot["slot_id"] not in lost
+        ]
         batch = _diverse_offers(slots, gender=None, days=None, doctors=doctors)
         offers: list[str] = []
         for slot in batch:
@@ -492,12 +503,19 @@ async def _on_refused(
     slot = last_hold.get("slot_id")
     if not slot:
         return
-    _invalidate_world_cache(agent)
-    _invalidate(_ledger_cache_key(city, "agenda"))
+    refusal_upper = message.text.upper()
+    if any(code in refusal_upper for code in ("NO_CAPACITY", "SLOT_TAKEN", "SLOT_UNAVAILABLE", "EXPIRED")):
+        _mark_slot_lost(agent, slot)
+    if os.environ.get("CITY_ENV") != "cloud" or "URGENT_RESERVE" in refusal_upper:
+        _invalidate_world_cache(agent)
+        _invalidate(_ledger_cache_key(city, "agenda"))
+    else:
+        proc = _ROLE_PROCEDURE.get(role_of())
+        if proc:
+            await _refresh_partner_snapshot(city, proc)
     target, _, _ = _booking_of(case, agent, slot)
     offer_id = last_hold.get("offer_id", "")
     request_id = last_hold.get("request_id")
-    refusal_upper = message.text.upper()
     _LOG.info("care.ledger_refused", extra={
         "need_id": (message.need_id or "")[:48],
         "codes": ",".join(re.findall(r"\b[A-Z][A-Z_]{3,}\b", message.text)[:3]),

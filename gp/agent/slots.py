@@ -408,11 +408,22 @@ def fitting(
         if near_lead:
             slot["near_lead"] = "true"
         penalty = _preference_penalty(slot, _slot_day(slot, at), gender, days, doctor)
+        # In cloud mode (agenda rate=60x -> 10 real min = 10 agenda hours), prefer slots with enough
+        # survival runway to still be in the future when the citizen confirms and the facility holds.
+        if os.environ.get("CITY_ENV") == "cloud":
+            safe_runway = (
+                timedelta(hours=2) if priority == "U"
+                else timedelta(hours=8) if priority == "B"
+                else timedelta(hours=12)
+            )
+            short_runway = (at - now) < safe_runway
+        else:
+            short_runway = (at - now) < _PREFERRED_LEAD
         # For U priority, prefer urgent-reserved slots first to preserve ordinary capacity for B/D.
         prefer_reserve = not (priority == "U" and reserved_u)
         chosen.append((
             language_match is LanguageMatch.UNKNOWN, near_lead, penalty,
-            at - now < _PREFERRED_LEAD, prefer_reserve, at, slot_id, slot,
+            short_runway, prefer_reserve, at, slot_id, slot,
         ))
     chosen.sort(key=lambda item: item[:7])
     return [slot for _, _, _, _, _, _, _, slot in chosen]

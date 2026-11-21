@@ -207,6 +207,9 @@ async def _send_offer_group(
     sent.groups[trigger] = slots
     if "relaxed=true" not in text.splitlines()[0].split():
         _claim_slots(city.agent_id, case, slots, _SOFT_CLAIM_SECONDS)
+    work = _BOOKING_WORK.get()
+    if work is not None:
+        work.waiting.clear()
     return True
 
 
@@ -307,6 +310,55 @@ _BOOKING_DEFERRED: dict[tuple[str, str], _BookingWork] = {}
 _PENDING_PARTNER_SEARCHES: dict[tuple[str, str], tuple[City, Message, float]] = {}
 
 
+_BOOKING_WATCHDOGS: set[str] = set()
+
+
+_PARTNER_COOLDOWN: dict[tuple[str, str], float] = {}
+
+
+def _mark_partner_unhealthy(agent: str, peer: str, seconds: float = 180.0) -> None:
+    if agent and peer:
+        _PARTNER_COOLDOWN[(agent, peer)] = time.monotonic() + seconds
+
+
+def _partner_cooled_down(agent: str, peer: str) -> bool:
+    until = _PARTNER_COOLDOWN.get((agent, peer))
+    if until is None:
+        return False
+    if time.monotonic() >= until:
+        _PARTNER_COOLDOWN.pop((agent, peer), None)
+        return False
+    return True
+
+
+def _ensure_reconcile_watchdog(city: City) -> None:
+    """Keep deferred cloud cases moving even during quiet intervals or cross-replica pushes."""
+    if os.environ.get("CITY_ENV") != "cloud":
+        return
+    agent = city.agent_id
+    if agent in _BOOKING_WATCHDOGS:
+        return
+    _BOOKING_WATCHDOGS.add(agent)
+
+    async def _loop() -> None:
+        try:
+            while any(owner == agent for owner, _ in _BOOKING_DEFERRED):
+                await asyncio.sleep(3.0)
+                if not any(owner == agent for owner, _ in _BOOKING_DEFERRED):
+                    break
+                try:
+                    await _continue_bookings(city)
+                except Exception:
+                    _LOG.debug("care.reconcile_watchdog.failed", exc_info=True)
+        finally:
+            _BOOKING_WATCHDOGS.discard(agent)
+
+    try:
+        asyncio.get_running_loop().create_task(_loop())
+    except RuntimeError:
+        _BOOKING_WATCHDOGS.discard(agent)
+
+
 def _schedule_partner_wake(
     key: tuple[str, str], entry: tuple[City, Message, float], delay: float,
 ) -> None:
@@ -370,21 +422,38 @@ async def _booking_read(
     city, need_id = work.city, work.message.need_id
     key = _booking_read_key(city.agent_id, request, need_id)
     now = time.monotonic()
+    cloud = os.environ.get("CITY_ENV") == "cloud"
+    if not refresh and request.startswith("world procedure=") and " day=" not in request:
+        spec = fields_of(request)
+        proc = spec.get("procedure", "")
+        page_str = spec.get("page", "")
+        max_page = _known_world_max_page(city.agent_id, proc)
+        if proc and page_str.isdecimal() and max_page is not None and int(page_str) > max_page:
+            return Message(
+                "chat", LEDGER, f"empty:{request}", need_id=need_id, recipient=city.agent_id,
+                body={"text": f"world procedure={proc} page={page_str}/{max_page}"},
+            )
     read = work.reads.get(request)
     if read is None:
         read = _BOOKING_READS.get(key)
+        inflight_window = (
+            _SHARED_INFLIGHT_CLOUD_TTL if (cloud and key[2] is None) else _BOOKING_REPLY_WINDOW
+        )
         reuse = read is not None and (
-            (not read.ready.is_set() and now - read.started < _BOOKING_REPLY_WINDOW)
+            (not read.ready.is_set() and now - read.started < inflight_window)
             or (not refresh and now < read.valid_until)
         )
         if not reuse:
             if (
-                not refresh and os.environ.get("CITY_ENV") == "cloud"
+                not refresh and cloud
                 and (request == "agenda" or request.startswith("world procedure="))
             ):
                 snap = _PUBLIC_SNAPSHOTS.get(_ledger_cache_key(city, request))
-                max_age = _AGENDA_SAMPLE_TTL if request == "agenda" else _BOOKING_WORLD_CLOUD_TTL
+                max_age = _AGENDA_CLOUD_TTL if request == "agenda" else _BOOKING_WORLD_CLOUD_TTL
+                refresh_at = _AGENDA_REFRESH_AT if request == "agenda" else _BOOKING_WORLD_REFRESH_AT
                 if snap is not None and now - snap[0] <= max_age:
+                    if now - snap[0] > refresh_at:
+                        await _bg_refresh_public(city, request)
                     read = _BookingRead(need_id, matches, ttl=ttl, request=request)
                     read.reply = snap[1]
                     read.valid_until = snap[0] + max_age
@@ -490,10 +559,12 @@ async def _continue_bookings(city: City) -> None:
                 break
             resumed = await _reconcile_booking_reads(city, read)
             await _resume_bookings(agent)
-            if not resumed:
+            if not resumed and os.environ.get("CITY_ENV") != "cloud":
                 break
     finally:
         _BOOKING_RECONCILING.remove(agent)
+        if any(owner == agent for owner, _ in _BOOKING_DEFERRED):
+            _ensure_reconcile_watchdog(city)
 
 
 def _publish_booking_reply(
@@ -503,6 +574,79 @@ def _publish_booking_reply(
     if identity in _BOOKING_PUSH_IDS:
         return True
     sent = _when(message.sent_at)
+    # Never let a Ledger refusal (e.g. "refused world code=SCHEMA_INVALID detail=page is 1 to 3"
+    # or "refused op=prescription") poison a pending _BookingRead for 16 minutes!
+    if first_word(message.text) == "refused":
+        resolved_any = False
+        if _refuses(message.text, "world"):
+            limit_match = _PAGE_LIMIT_RE.search(message.text)
+            max_page = int(limit_match.group(1)) if limit_match else None
+            ref_proc = fields_of(message.text).get("procedure", "")
+            inflight_here = list(_BOOKING_INFLIGHT.get((agent, message.need_id), ()))
+            world_reads = [r for r in inflight_here if r.request.startswith("world ")]
+            if max_page is not None:
+                procs = {ref_proc} if ref_proc else {
+                    fields_of(r.request).get("procedure", "") for r in world_reads
+                }
+                for proc in procs:
+                    if proc:
+                        _record_world_page_limit(agent, proc, max_page)
+                # Unblock EVERY open case across the pod waiting on a page beyond max_page!
+                for r_key, r_item in list(_BOOKING_READS.items()):
+                    if r_key[0] != agent or r_item.ready.is_set() or not r_item.request.startswith("world "):
+                        continue
+                    spec = fields_of(r_item.request)
+                    r_proc = spec.get("procedure", "")
+                    r_page = spec.get("page", "")
+                    if (
+                        (not procs or r_proc in procs)
+                        and " day=" not in r_item.request
+                        and r_page.isdecimal() and int(r_page) > max_page
+                    ):
+                        r_item.reply = Message(
+                            "chat", LEDGER, f"refused:{message.msg_id}:{r_page}",
+                            need_id=r_item.need_id, recipient=agent,
+                            body={"text": f"world procedure={r_proc} page={r_page}/{max_page}"},
+                            sent_at=message.sent_at,
+                        )
+                        r_item.valid_until = time.monotonic() + 60.0
+                        r_item.ready.set()
+                        _clear_booking_read(agent, r_item)
+                        resolved_any = True
+            for r_item in world_reads:
+                if r_item.ready.is_set():
+                    continue
+                if ref_proc and fields_of(r_item.request).get("procedure") != ref_proc:
+                    continue
+                spec = fields_of(r_item.request)
+                r_proc = spec.get("procedure", ref_proc or "VIS-FIS")
+                r_page = spec.get("page", "1")
+                cap = max_page or (int(r_page) if r_page.isdecimal() else 1)
+                r_item.reply = Message(
+                    "chat", LEDGER, f"refused:{message.msg_id}:{r_page}",
+                    need_id=r_item.need_id, recipient=agent,
+                    body={"text": f"world procedure={r_proc} page={r_page}/{cap}"},
+                    sent_at=message.sent_at,
+                )
+                r_item.valid_until = time.monotonic() + 30.0
+                r_item.ready.set()
+                _clear_booking_read(agent, r_item)
+                resolved_any = True
+        elif _refuses(message.text, "prescription"):
+            ref_rx = fields_of(message.text).get("prescription_number", "")
+            for r_item in list(_BOOKING_INFLIGHT.get((agent, message.need_id), ())):
+                if r_item.ready.is_set() or not r_item.request.startswith("prescription "):
+                    continue
+                if ref_rx and fields_of(r_item.request).get("prescription_number") != ref_rx:
+                    continue
+                r_item.reply = message
+                r_item.ready.set()
+                _clear_booking_read(agent, r_item)
+                resolved_any = True
+        if resolved_any:
+            _remember_booking_reply(identity)
+            return True
+        return False
     candidates = [
         read for read in _BOOKING_INFLIGHT.get((agent, message.need_id), ())
         if not read.ready.is_set() and message.recipient in {"", agent}
@@ -578,14 +722,19 @@ async def _booking_turn(city: City, message: Message) -> None:
     token = _BOOKING_TURN.set(True)
     try:
         if message.sender == LEDGER:
-            if message.need_id and first_word(message.text) in {"prescription", "agenda", "world", "slots"}:
+            if message.need_id and first_word(message.text) in {"prescription", "agenda", "world", "slots", "refused"}:
                 key = (city.agent_id, message.need_id)
-                if city.agent_id not in _BOOKING_RECOVERED:
+                if os.environ.get("CITY_ENV") != "cloud" and city.agent_id not in _BOOKING_RECOVERED:
                     await _recover_bookings(city, message)
                 else:
                     async with _case_gate(_TURN_GATES, key):
-                        if key not in _BOOKING_DEFERRED:
-                            await _advance(city, message, fixed=None)
+                        saved = _BOOKING_DEFERRED.get(key)
+                        if saved is not None:
+                            # Never drop an unmatched Ledger push on a deferred case (multi-replica
+                            # or out-of-order delivery): clear stale snapshot and advance now.
+                            saved.snapshot = None
+                            _BOOKING_DEFERRED.pop(key, None)
+                        await _advance(city, message, fixed=None)
             return
         if os.environ.get("CITY_ENV") == "cloud" and message.sender.startswith("citizen:"):
             await _maybe_refresh_rules(city, message)
@@ -836,12 +985,13 @@ async def _partners(
         return []
     local, partner, district = _world_route(chat)
     if not (partner or district is not None):
+        world_route_ttl = 600 if os.environ.get("CITY_ENV") == "cloud" else 3
         routing, peers = await asyncio.gather(
             _ledger_data(
                 city, need_id, chat, "world",
                 lambda row: row.sender == LEDGER and first_word(row.text) == "world"
                 and not _all_slot_pages([row]),
-                ttl=3, timeout=1,
+                ttl=world_route_ttl, timeout=1,
             ),
             _peers_for(city, service),
         )
@@ -862,7 +1012,7 @@ async def _partners(
         if wanted and any(_LEARNED_LANGUAGES.get(doc_id, {}).get(wanted) is True for doc_id in docs)
     }
 
-    def rank(peer) -> tuple[bool, bool, bool, bool]:
+    def rank(peer) -> tuple[bool, bool, bool, bool, bool]:
         profile = profiles.get(peer.agent_id, {})
         languages = _languages(profile, {}) or set().union(*(
             _normalize_languages(getattr(peer, key, None)) for key in _LANGUAGE_KEYS
@@ -872,7 +1022,8 @@ async def _partners(
             access = _accessibility(getattr(peer, "wheelchair", None))
         named = bool(partner and partner in {peer.agent_id, getattr(peer, "asst", ""), profile.get("asst")})
         known_lang = bool(wanted and (wanted in languages or peer.agent_id in learned_peers))
-        return (not known_lang, not named, bool(wanted and wanted not in languages),
+        cooled = _partner_cooled_down(city.agent_id, peer.agent_id)
+        return (cooled, not known_lang, not named, bool(wanted and wanted not in languages),
                 bool(wheelchair and access is not True))
 
     return list(dict.fromkeys(peer.agent_id for peer in sorted(eligible, key=rank)))
@@ -937,41 +1088,46 @@ async def _cross_asst_search(
             and _within_booking_schedule(slot, available_days, time_windows or [])
         ]
 
-    while time.monotonic() < deadline:
-        wave = [peer for peer in candidates if peer not in attempted][:_PARTNER_WAVE]
-        attempted.update(wave)
-
-        async def send_wave() -> bool:
+    cloud = os.environ.get("CITY_ENV") == "cloud"
+    responses: list[Message] = []
+    if cloud:
+        # Non-blocking cloud cross-ASST search: fire one smart wave of up to 4 ranked peers,
+        # wait only 0.5s for immediate push replies, then park with an auto-waking fallback timer
+        # instead of blocking the worker turn for 6s + 9 history polls.
+        wave = [peer for peer in candidates if peer not in attempted][:4]
+        if wave:
+            attempted.update(wave)
             delivered = await asyncio.gather(*(_say(city, peer, request) for peer in wave))
             peers.update(peer for peer, ok in zip(wave, delivered) if ok)
-            return True
+        if peers:
+            def partner_reply_cloud(row: Message) -> bool:
+                if row.sender not in peers or first_word(row.text) not in {"offer", "cancel"}:
+                    return False
+                fields = fields_of(row.text)
+                if first_word(row.text) == "cancel" and fields.get("offer_id"):
+                    return False
+                return fields.get("request_id") in {request_id, None}
 
-        def complete(rows: list[Message]) -> bool:
-            replies = _remote_responses(rows, agent, request_id, peers)
-            if {row.sender for row in replies} >= peers:
-                return True
-            return any(
-                slot.get("language_unverified") != "true"
-                and not _preference_penalty(slot, _slot_day(slot), gender, days, {})
-                for slot in usable_slots(rows, replies)
-            )
+            def complete_cloud(rows: list[Message]) -> bool:
+                replies = _remote_responses(rows, agent, request_id, peers)
+                if {row.sender for row in replies} >= peers:
+                    return True
+                return any(
+                    slot.get("language_unverified") != "true"
+                    for slot in usable_slots(rows, replies)
+                )
 
-        def partner_reply(row: Message) -> bool:
-            if row.sender not in attempted or first_word(row.text) not in {"offer", "cancel"}:
-                return False
-            fields = fields_of(row.text)
-            if first_word(row.text) == "cancel" and fields.get("offer_id"):
-                return False
-            return fields.get("request_id") in {request_id, None}
-
-        remaining = deadline - time.monotonic()
-        more = any(peer not in attempted for peer in candidates)
-        chat = await _until(
-            city, message.need_id, chat, complete,
-            accept=partner_reply, timeout=min(remaining, _PARTNER_WAVE_WAIT_SECONDS) if more else remaining,
-            send=send_wave if wave else None, refresh=bool(wave),
-        )
+            if not complete_cloud(chat):
+                chat = await _until(
+                    city, message.need_id, chat, complete_cloud,
+                    accept=partner_reply_cloud, timeout=0.5 if wave else 0.05,
+                )
         responses = _remote_responses(chat, agent, request_id, peers)
+        for row in responses:
+            if first_word(row.text) == "cancel" and fields_of(row.text).get("reason") in {
+                "facility_unavailable", "procedure_not_offered",
+            }:
+                _mark_partner_unhealthy(agent, row.sender)
         remote_lines = _remote_slot_lines(responses, request_id, procedure)
         for line in remote_lines:
             rf = fields_of(line)
@@ -981,8 +1137,53 @@ async def _cross_asst_search(
         usable = usable_slots(chat, responses)
         verified = [slot for slot in usable if slot.get("language_unverified") != "true"]
         batch = _diverse_offers(verified if lang else usable, gender=gender, days=days, doctors=doctors, for_citizen=True)
-        if verified or not more:
-            break
+    else:
+        while time.monotonic() < deadline:
+            wave = [peer for peer in candidates if peer not in attempted][:_PARTNER_WAVE]
+            attempted.update(wave)
+
+            async def send_wave() -> bool:
+                delivered = await asyncio.gather(*(_say(city, peer, request) for peer in wave))
+                peers.update(peer for peer, ok in zip(wave, delivered) if ok)
+                return True
+
+            def complete(rows: list[Message]) -> bool:
+                replies = _remote_responses(rows, agent, request_id, peers)
+                if {row.sender for row in replies} >= peers:
+                    return True
+                return any(
+                    slot.get("language_unverified") != "true"
+                    and not _preference_penalty(slot, _slot_day(slot), gender, days, {})
+                    for slot in usable_slots(rows, replies)
+                )
+
+            def partner_reply(row: Message) -> bool:
+                if row.sender not in attempted or first_word(row.text) not in {"offer", "cancel"}:
+                    return False
+                fields = fields_of(row.text)
+                if first_word(row.text) == "cancel" and fields.get("offer_id"):
+                    return False
+                return fields.get("request_id") in {request_id, None}
+
+            remaining = deadline - time.monotonic()
+            more = any(peer not in attempted for peer in candidates)
+            chat = await _until(
+                city, message.need_id, chat, complete,
+                accept=partner_reply, timeout=min(remaining, _PARTNER_WAVE_WAIT_SECONDS) if more else remaining,
+                send=send_wave if wave else None, refresh=bool(wave),
+            )
+            responses = _remote_responses(chat, agent, request_id, peers)
+            remote_lines = _remote_slot_lines(responses, request_id, procedure)
+            for line in remote_lines:
+                rf = fields_of(line)
+                if rf.get("facility") and rf.get("doctor_id"):
+                    _PARTNER_DOCTORS.setdefault(rf["facility"], set()).add(rf["doctor_id"])
+            doctors = _world_doctors(chat)
+            usable = usable_slots(chat, responses)
+            verified = [slot for slot in usable if slot.get("language_unverified") != "true"]
+            batch = _diverse_offers(verified if lang else usable, gender=gender, days=days, doctors=doctors, for_citizen=True)
+            if verified or not more:
+                break
     if not batch:
         if os.environ.get("CITY_ENV") == "cloud" and peers:
             replied_peers = {row.sender for row in responses}
@@ -1072,6 +1273,10 @@ async def _availability_page(
     city: City, message: Message, chat: list[Message], procedure: str, page: int,
     *, refresh: bool = False, day: str | None = None,
 ) -> Message | None:
+    if day is None and not refresh and page > 1:
+        max_page = _known_world_max_page(city.agent_id, procedure)
+        if max_page is not None and page > max_page:
+            return None
     scope = chat if page == 1 else _slot_search_history(chat)
     request = f"world procedure={procedure}"
     if day is not None:
@@ -1082,7 +1287,7 @@ async def _availability_page(
 
     world_ttl = (
         _BOOKING_WORLD_CLOUD_TTL
-        if os.environ.get("CITY_ENV") == "cloud" and (page <= 2 or day is not None)
+        if os.environ.get("CITY_ENV") == "cloud" and (page <= 3 or day is not None)
         else (3 if page <= 2 else 0)
     )
     return await _ledger_data(
@@ -1152,10 +1357,14 @@ async def _booking_metadata(
             and site not in _BRERA_ACCESSIBILITY
         )
         if language_missing or gender_missing or access_missing:
+            if os.environ.get("CITY_ENV") == "cloud":
+                snap = _PUBLIC_SNAPSHOTS.get(_ledger_cache_key(city, "catalogue"))
+                if snap is not None and time.monotonic() - snap[0] <= 1800.0:
+                    return _merge_history(chat, [snap[1]])
             catalogue = await _ledger_data(
                 city, message.need_id, chat, "catalogue",
                 lambda row: row.sender == LEDGER and first_word(row.text) == "catalogue",
-                ttl=300, timeout=2,
+                ttl=1800, timeout=2,
             )
             if catalogue is not None:
                 return _merge_history(chat, [catalogue])
@@ -1574,7 +1783,13 @@ async def _advance_alone(
         slot_pages = _all_slot_pages(chat)
         page_nums = [_page(p) for p in slot_pages]
         fetched_pages.update(p for p, _ in page_nums)
-        pages = max((t for _, t in page_nums), default=1)
+        # Use the latest page-1 total (capped by any Ledger SCHEMA_INVALID limit) instead of
+        # max() over stale history, so shrinking worlds never request an out-of-range page.
+        latest_totals = [t for p, t in page_nums if p == 1]
+        pages = latest_totals[-1] if latest_totals else max((t for _, t in page_nums), default=1)
+        known_max = _known_world_max_page(agent, procedure)
+        if known_max is not None:
+            pages = min(pages, known_max)
         world_lines = scoped_lines if scoped else [line for page_text in slot_pages for line in page_text.splitlines()]
         chat = await _booking_metadata(
             city, message, chat, world_lines, procedure, lang=doctor_language,
@@ -1609,7 +1824,10 @@ async def _advance_alone(
         )
         has_days = len({_slot_day(slot) for slot in batch}) >= 2 or (pref_days and len(pref_days) == 1)
         has_doctors = len({slot["doctor_id"] for slot in batch}) >= 2
-        if scoped or (len(fully_matched) >= min(_SUFFICIENT_OFFERS, _OFFER_LIMIT) and has_days and has_doctors):
+        comfortable = [slot for slot in fully_matched if slot.get("near_lead") != "true"]
+        if scoped or (
+            len(comfortable) >= min(_SUFFICIENT_OFFERS, _OFFER_LIMIT) and has_days and has_doctors
+        ) or (os.environ.get("CITY_ENV") == "cloud" and len(comfortable) >= 4):
             break
         if fast_replace and batch:
             break  # more pages would cost another Ledger round before the citizen hears back
@@ -1667,17 +1885,52 @@ async def _advance_alone(
                 chat = _merge_history(chat, later)
                 doctors = _world_doctors(chat)
                 world_lines.extend(line for page in later for line in page.text.splitlines())
+        facilities_map = _world_facilities(chat)
+        wc_req = _wheelchair_requested(chat)
+        # Tiered constraint relaxation so 0-acceptable-slot journeys (e.g. rare languages like ar/tr/en
+        # with no matching doctor) ALWAYS receive a real relaxed=true alternative (0 pts) instead of
+        # penalized silence (-1 pt).
         relaxed = [
             slot for slot in fitting(
                 world_lines, now=now, priority=None, lang=doctor_language, gender=None, days=None,
                 facility=own_facility, procedure=procedure, doctors=doctors,
-                facilities=_world_facilities(chat), wheelchair=_wheelchair_requested(chat),
+                facilities=facilities_map, wheelchair=wc_req,
             )
             if slot["slot_id"] not in taken and slot["facility"] not in unavailable
             and slot.get("language_unverified") != "true"
             and _within_booking_schedule(slot, available_days, time_windows)
             and slot["slot_id"] not in lost
         ][:2]
+        if not relaxed:
+            relaxed = [
+                slot for slot in fitting(
+                    world_lines, now=now, priority=None, lang=doctor_language, gender=None, days=None,
+                    facility=own_facility, procedure=procedure, doctors=doctors,
+                    facilities=facilities_map, wheelchair=wc_req,
+                )
+                if slot["slot_id"] not in taken and slot["facility"] not in unavailable
+                and slot.get("language_unverified") != "true"
+                and slot["slot_id"] not in lost
+            ][:2]
+        if not relaxed:
+            relaxed = [
+                slot for slot in fitting(
+                    world_lines, now=now, priority=None, lang="", gender=None, days=None,
+                    facility=own_facility, procedure=procedure, doctors=doctors,
+                    facilities=facilities_map, wheelchair=False,
+                )
+                if slot["slot_id"] not in taken and slot["facility"] not in unavailable
+                and slot["slot_id"] not in lost
+            ][:2]
+        if not relaxed:
+            relaxed = [
+                slot for slot in fitting(
+                    world_lines, now=now, priority=None, lang="", gender=None, days=None,
+                    facility=own_facility, procedure=procedure, doctors=doctors,
+                    facilities=facilities_map, wheelchair=False,
+                )
+                if slot["facility"] not in unavailable
+            ][:2]
         if relaxed:
             addresses = await _facility_addresses(city, {slot["facility"] for slot in relaxed}, procedure)
             if replacing:
@@ -1999,6 +2252,20 @@ async def _partner_offer_current(city: City, message: Message, offer: dict[str, 
     limit = _when(offer.get("expiry") or offer.get("agenda_date") or "")
     if limit is None or not _weekday_slot(offer):
         return False
+    for row in chat:
+        if row.sender != city.agent_id or row.recipient != message.sender or first_word(row.text) != "cancel":
+            continue
+        fields = fields_of(row.text)
+        if fields.get("offer_id") == offer.get("offer_id") and fields.get("request_id") == offer.get("request_id"):
+            return False
+    if os.environ.get("CITY_ENV") == "cloud":
+        snap = _PUBLIC_SNAPSHOTS.get(_ledger_cache_key(city, "agenda"))
+        now = _agenda_now([snap[1]]) if snap is not None else _agenda_now(chat)
+        if now is not None:
+            return now < limit
+        # Do not spuriously reject a partner's booking when agenda snapshot is cold:
+        # let the Ledger's hold be the authoritative expiry check.
+        return True
     previous = {row.msg_id for row in chat}
 
     def current_agenda(row: Message) -> bool:
@@ -2092,11 +2359,51 @@ async def _on_confirm(
             await _advance(city, message, fixed=fixed)
             return
         confirmed, cancelled = _booking_slots(chat, agent, citizen)
-        if confirmed - cancelled:
-            if not any(
+        pending_slots = confirmed - cancelled
+        if pending_slots:
+            has_receipt = any(
                 row.sender == agent and row.recipient == citizen and first_word(row.text) == "booking.receipt"
                 for row in chat
-            ):
+            )
+            if not has_receipt:
+                if os.environ.get("CITY_ENV") == "cloud":
+                    read_ag = _BOOKING_READS.get(_booking_read_key(agent, "agenda", message.need_id))
+                    snap_ag = _PUBLIC_SNAPSHOTS.get(_ledger_cache_key(city, "agenda"))
+                    now_check = max((
+                        at for at in (
+                            _agenda_now(chat),
+                            _agenda_now([read_ag.reply]) if read_ag and read_ag.reply else None,
+                            _agenda_now([snap_ag[1]]) if snap_ag else None,
+                        ) if at is not None
+                    ), default=None)
+                    last_fwd = next((
+                        row for row in reversed(chat)
+                        if row.sender == agent and row.recipient.startswith("agent:")
+                        and first_word(row.text) == "confirm"
+                        and fields_of(row.text).get("slot_id") in pending_slots
+                    ), None)
+                    fwd_fields = fields_of(last_fwd.text) if last_fwd is not None else {}
+                    fwd_offer_id = fwd_fields.get("local_offer_id") or fwd_fields.get("offer_id") or offer_id
+                    fwd_slot = fwd_fields.get("slot_id", "")
+                    fwd_at = _when(fwd_fields.get("agenda_date", ""))
+                    fwd_sent = _when(last_fwd.sent_at) if last_fwd is not None else None
+                    slot_expired = now_check is not None and fwd_at is not None and fwd_at <= now_check
+                    facility_stalled = (
+                        fwd_sent is not None
+                        and (datetime.now(timezone.utc) - fwd_sent) >= timedelta(seconds=180)
+                    )
+                    if last_fwd is not None and (slot_expired or facility_stalled):
+                        if fwd_slot:
+                            _mark_slot_lost(agent, fwd_slot)
+                        reason = "past" if slot_expired else "facility_unavailable"
+                        note = (
+                            "The facility did not confirm that slot in time; I am finding an alternative right away."
+                            if english else "La struttura non ha confermato quello slot in tempo; le propongo subito un'alternativa."
+                        )
+                        if fwd_offer_id and not _we(chat, agent, f"offer_id={fwd_offer_id}", to=citizen, word="cancel"):
+                            await _say(city, citizen, f"cancel offer_id={fwd_offer_id} reason={reason} {note}")
+                        await _advance(city, message, fixed=fixed)
+                        return
                 await _booking_notice(
                     city, chat, citizen,
                     "I have already sent your request to the facility. I will send the receipt when it is confirmed."
@@ -2104,8 +2411,10 @@ async def _on_confirm(
                 )
             return
         read = _BOOKING_READS.get(_booking_read_key(agent, "agenda", message.need_id))
+        snap_ag = _PUBLIC_SNAPSHOTS.get(_ledger_cache_key(city, "agenda"))
         shared_now = _agenda_now([read.reply]) if read is not None and read.reply is not None else None
-        now = max((at for at in (_agenda_now(chat), shared_now) if at is not None), default=None)
+        snap_now = _agenda_now([snap_ag[1]]) if snap_ag is not None else None
+        now = max((at for at in (_agenda_now(chat), shared_now, snap_now) if at is not None), default=None)
         expiry = min((at for at in (_when(offer.get("expiry", "")), appointment) if at is not None), default=None)
         if now is not None and expiry is not None and expiry <= now + _FACILITY_CONFIRM_LEAD:
             reason = "past" if expiry <= now else "insufficient_time"
@@ -2481,11 +2790,12 @@ async def _partner_cancel(
     if facility_reason not in {"prescription_expired", "rule_p2_no_consent", "consent_declined"}:
         # The facility could not hold it: keep it out of every case's next offers, not only this one.
         _mark_slot_lost(city.agent_id, confirmed.get("slot_id", ""))
-    if fields.get("reason") in {"prescription_expired", "rule_p2_no_consent", "no_availability"}:
-        _invalidate_world_cache(city.agent_id)
+    if fields.get("reason") in {"prescription_expired", "rule_p2_no_consent"}:
         _invalidate(_ledger_cache_key(city, "rules"))
         if os.environ.get("CITY_ENV") == "cloud":
             await _maybe_refresh_rules(city, message, force=True)
+    elif fields.get("reason") == "no_availability" and os.environ.get("CITY_ENV") != "cloud":
+        _invalidate_world_cache(city.agent_id)
     accepted: list[Message] = []
     if (
         offer_id

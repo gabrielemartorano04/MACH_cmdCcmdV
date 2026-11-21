@@ -88,16 +88,46 @@ _LEDGER_WAIT = 7.0
 _CLOUD_WRITE_WAIT = 0.4
 
 
-_BOOKING_WORLD_CLOUD_TTL = 30.0
+_AGENDA_CLOUD_TTL = 180.0
 
 
-_PARTNER_CLOUD_WAIT = 20.0
+_AGENDA_REFRESH_AT = 90.0
+
+
+_BOOKING_WORLD_CLOUD_TTL = 90.0
+
+
+_BOOKING_WORLD_REFRESH_AT = 40.0
+
+
+_SHARED_INFLIGHT_CLOUD_TTL = 25.0
+
+
+_PARTNER_CLOUD_WAIT = 15.0
 
 
 _GP_WORLD_REFRESH = 180.0
 
 
 _CLOCK_SKEW_TOLERANCE = timedelta(seconds=5)
+
+
+_WORLD_MAX_PAGES: dict[tuple[str, str], tuple[float, int]] = {}
+
+
+_PAGE_LIMIT_RE = re.compile(r"\bpage\s+is\s+1\s+to\s+(\d+)\b", re.IGNORECASE)
+
+
+def _record_world_page_limit(agent: str, procedure: str, max_page: int) -> None:
+    if agent and procedure and max_page >= 1:
+        _WORLD_MAX_PAGES[(agent, procedure)] = (time.monotonic() + 120.0, max_page)
+
+
+def _known_world_max_page(agent: str, procedure: str) -> int | None:
+    entry = _WORLD_MAX_PAGES.get((agent, procedure))
+    if entry is None or time.monotonic() > entry[0]:
+        return None
+    return entry[1]
 
 
 _BOOKING_PUSH_WAIT = 0.15
@@ -597,7 +627,7 @@ async def _peers_for(city: City, service: str):
         except (CapError, TimeoutError):
             return None
 
-    return await _cached((city.agent_id, "find", service), 120, load) or []
+    return await _cached((city.agent_id, "find", service), 600, load) or []
 
 
 def _ledger_cache_key(city: City, request: str) -> tuple[str, str, str]:
@@ -645,9 +675,11 @@ async def _ledger_data(
         and role_of() == "family_counseling"
     ):
         snap = _PUBLIC_SNAPSHOTS.get(key)
-        if snap is not None and time.monotonic() - snap[0] <= 60.0:
-            if time.monotonic() - snap[0] > 20.0:
-                await _refresh_partner_snapshot(city, "CONS-GIN")
+        max_age = _AGENDA_CLOUD_TTL if request == "agenda" else _BOOKING_WORLD_CLOUD_TTL
+        refresh_at = _AGENDA_REFRESH_AT if request == "agenda" else _BOOKING_WORLD_REFRESH_AT
+        if snap is not None and time.monotonic() - snap[0] <= max_age:
+            if time.monotonic() - snap[0] > refresh_at:
+                await _bg_refresh_public(city, request)
             return Message("chat", LEDGER, f"cache:{request}", need_id=need_id,
                            recipient=city.agent_id, body=snap[1].body, sent_at=snap[1].sent_at)
 
@@ -819,8 +851,18 @@ def _remember_public_read(city: City, message: Message) -> None:
         if head == "world" and "symptom_code=" in message.text:
             _PUBLIC_SNAPSHOTS[_ledger_cache_key(city, "world")] = (time.monotonic(), message)
         return
+    if head == "refused" and _refuses(message.text, "world"):
+        limit_match = _PAGE_LIMIT_RE.search(message.text)
+        if limit_match:
+            max_page = int(limit_match.group(1))
+            proc = fields_of(message.text).get("procedure") or _ROLE_PROCEDURE.get(role) or ""
+            if proc:
+                _record_world_page_limit(city.agent_id, proc, max_page)
+        return
     if head == "agenda" and _when(fields_of(message.text).get("agenda_now", "")) is not None:
         request = "agenda"
+    elif head == "catalogue":
+        request = "catalogue"
     elif _all_slot_pages([message]):
         header = fields_of(message.text.splitlines()[0])
         declared = header.get("procedure")
@@ -835,10 +877,23 @@ def _remember_public_read(city: City, message: Message) -> None:
             return
         day = header.get("day")
         day_part = f" day={day}" if day and day != "all" else ""
-        request = f"world procedure={proc}{day_part} page={_page(message.text)[0]}"
+        page_num, page_total = _page(message.text)
+        if not day_part and page_total >= 1:
+            _record_world_page_limit(city.agent_id, proc, page_total)
+        request = f"world procedure={proc}{day_part} page={page_num}"
     else:
         return
     _PUBLIC_SNAPSHOTS[_ledger_cache_key(city, request)] = (time.monotonic(), message)
+
+
+async def _bg_refresh_public(city: City, request: str, *, min_interval: float = 30.0) -> None:
+    """Trigger a single non-blocking background refresh for a shared public Ledger read."""
+    now = time.monotonic()
+    key = _ledger_cache_key(city, request)
+    if now - _SNAPSHOT_QUERIES.get(key, -min_interval) < min_interval:
+        return
+    _SNAPSHOT_QUERIES[key] = now
+    await _say(city, LEDGER, request)
 
 
 def _gp_world_snapshot(agent: str) -> Message | None:
@@ -914,7 +969,7 @@ _P1_ACTIVATED_AT: dict[str, datetime] = {}
 _RULES_PROBED_AT: dict[str, float] = {}
 
 
-_RULES_PROBE_INTERVAL = 45.0
+_RULES_PROBE_INTERVAL = 60.0
 
 
 def _invalidate_world_cache(agent: str) -> None:
@@ -922,6 +977,8 @@ def _invalidate_world_cache(agent: str) -> None:
         _invalidate(key)
     for key in [k for k in _PUBLIC_SNAPSHOTS if k[0] == agent and k[1] == "ledger-read" and k[2].startswith("world ")]:
         _PUBLIC_SNAPSHOTS.pop(key, None)
+    for key in [k for k in _WORLD_MAX_PAGES if k[0] == agent]:
+        _WORLD_MAX_PAGES.pop(key, None)
     for key, read in list(_BOOKING_READS.items()):
         if key[0] == agent and key[1].startswith("world "):
             read.valid_until = 0.0
@@ -1053,6 +1110,14 @@ async def _read_p2(city: City, message: Message, chat: list[Message]) -> bool | 
         return None
     if message.sender == LEDGER and first_word(message.text) == "rules":
         return _record_rules(city.agent_id, message.text)["P2"]
+    # When P2 is already known active in cloud mode, fail-safe immediately without a 2s Ledger hop.
+    # Never skip a fresh check when P2 was False or unknown (a rule activation could have happened).
+    if (
+        os.environ.get("CITY_ENV") == "cloud"
+        and _LAST_RULES.get(city.agent_id, {}).get("P2") is True
+        and time.monotonic() - _RULES_PROBED_AT.get(city.agent_id, 0.0) < 90.0
+    ):
+        return True
     reply = await _ledger_data(
         city, message.need_id, chat, "rules",
         lambda row: row.sender == LEDGER and first_word(row.text) == "rules",
