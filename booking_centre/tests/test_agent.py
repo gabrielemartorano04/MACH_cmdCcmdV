@@ -669,6 +669,94 @@ async def concurrent_bookings(path=BRAIN):
 
 
 class EventAndCacheTests(unittest.IsolatedAsyncioTestCase):
+    async def test_facility_recovers_history_only_replies_and_forwards_a_single_receipt(self):
+        relay = PushCity()
+        relay.auto_deliver_peers = True
+        desk = relay.agent(DESK, "booking_centre")
+        relay.agent(BRERA_HOSPITAL, "hospital")
+        case = "need:facility-recovery"
+        original_answer = relay.answer
+
+        async def answer(request):
+            if request.sender != BRERA_HOSPITAL:
+                await original_answer(request)
+                return
+            await asyncio.sleep(0.02)
+            data = desk.fields_of(request.text)
+            if request.text.startswith("hold "):
+                response = f"held slot_id={data['slot_id']} hold_id=H1 fence=1"
+            else:
+                self.assertTrue(request.text.startswith("commit hold_id=H1 "))
+                response = f"committed slot_id={chosen['slot_id']} booking_id=B1 ledger_ref=ref-1"
+            relay.add(LEDGER, BRERA_HOSPITAL, case, response)
+
+        relay.answer = answer
+        request = relay.add(CITIZEN, DESK, case, "need.request prescription_number=RX-1")
+        await relay.dispatch(request)
+        await relay.settle()
+        offer = desk._offer_groups(relay.rows, DESK, CITIZEN)[0]
+        chosen = desk._offer_options(offer.text)[0]
+        text = f"confirm offer_id={chosen['offer_id']} consent_ref=C1"
+        confirmation = relay.add(CITIZEN, DESK, case, text)
+        await relay.dispatch(confirmation)
+        await asyncio.wait_for(relay.settle(), timeout=1)
+
+        held = next(row for row in relay.rows if row.text.startswith("held "))
+        committed = next(row for row in relay.rows if row.text.startswith("committed "))
+        repeat = relay.add(CITIZEN, DESK, case, text)
+        await asyncio.gather(relay.dispatch(held), relay.dispatch(committed), relay.dispatch(repeat))
+        await relay.settle()
+        self.assertEqual(relay.writes[(LEDGER, "hold")], 1)
+        self.assertEqual(relay.writes[(LEDGER, "commit")], 1)
+        receipts = [row for row in relay.rows if row.text.startswith("booking.receipt ")]
+        self.assertEqual([row.recipient for row in receipts], [DESK, CITIZEN])
+        self.assertTrue(all("booking_id=B1 ledger_ref=ref-1" in row.text for row in receipts))
+
+    async def test_unmatched_held_cannot_borrow_another_slots_consent(self):
+        relay = PushCity()
+        relay.agent(FACILITY, "hospital")
+        case = "need:unmatched-hold"
+        relay.add(FACILITY, LEDGER, case, f"hold slot_id=OTHER consent_ref=C1 citizen={CITIZEN}")
+        unmatched = relay.add(LEDGER, FACILITY, case, "held slot_id=S1 hold_id=bk-1 fence=1")
+        await relay.dispatch(unmatched)
+        await relay.settle()
+        self.assertEqual(relay.writes[(LEDGER, "commit")], 0)
+
+    async def test_contended_slot_has_one_commit_and_one_refusal(self):
+        relay = PushCity()
+        relay.agent(FACILITY, "hospital")
+        original_answer = relay.answer
+        owner = None
+
+        async def answer(request):
+            nonlocal owner
+            if request.text.startswith("hold "):
+                if owner is not None and owner != request.need_id:
+                    refusal = relay.add(
+                        LEDGER, FACILITY, request.need_id, "refused op=hold slot_id=S1 code=SLOT_TAKEN",
+                    )
+                    await relay.dispatch(refusal)
+                    return
+                owner = request.need_id
+            await original_answer(request)
+
+        relay.answer = answer
+        confirmations = [
+            relay.add(DESK, FACILITY, f"need:contention-{index}",
+                      f"confirm facility={FACILITY} offer_id=O{index} slot_id=S1 "
+                      f"citizen=citizen:C{index} consent_ref=C{index}")
+            for index in range(2)
+        ]
+        await asyncio.gather(*(relay.dispatch(row) for row in confirmations))
+        await relay.settle()
+        self.assertEqual(relay.writes[(LEDGER, "hold")], 2)
+        self.assertEqual(relay.writes[(LEDGER, "commit")], 1)
+        replies = [row for row in relay.rows if row.sender == FACILITY and row.recipient == DESK]
+        self.assertEqual({row.need_id for row in replies}, {row.need_id for row in confirmations})
+        self.assertEqual([row.need_id for row in replies if row.text.startswith("booking.receipt ")], [owner])
+        self.assertEqual([row.need_id for row in replies if row.text.startswith("cancel reason=no_availability ")],
+                         [row.need_id for row in confirmations if row.need_id != owner])
+
     async def test_four_individual_refusals_and_late_schedule_produce_one_safe_replacement(self):
         relay = PushCity()
         brain = relay.agent(DESK, "booking_centre")

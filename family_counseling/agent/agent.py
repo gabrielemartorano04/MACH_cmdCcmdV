@@ -73,8 +73,9 @@ _LOG = logging.getLogger("care")
 _LEDGER_WAIT = 7.0
 _BOOKING_PUSH_WAIT = 0.15
 _BOOKING_REPLY_WINDOW = 16 * 60
-_PULL_TRIES = 12
+_PULL_TRIES = 3
 _PULL_PAUSE = 0.25
+_PUSH_GRACE = 0.05
 _PARTNER_WAVE = 3
 _PARTNER_WAVE_WAIT_SECONDS = 1.5
 _PARTNER_SEARCH_SECONDS = 6
@@ -508,8 +509,7 @@ async def main(need: Need, city: City) -> None:
         return
     key = (city.agent_id, message.need_id or message.msg_id)
     async with _case_gate(_TURN_GATES, key):
-        case = await _case_history(city, message)
-        await handle(role, city, message, case)
+        await handle(role, city, message, await _case_history(city, message))
 
 
 def _asks_address(message: Message) -> bool:
@@ -687,14 +687,28 @@ def _exact(chat: list[Message], agent: str, text: str) -> bool:
 
 _DELIVERED: OrderedDict[tuple[str, str, str, str], float] = OrderedDict()
 _DELIVERING: dict[tuple[str, str, str, str], asyncio.Future[bool]] = {}
+_WAIT_SEND: ContextVar[tuple[City, list[Message]] | None] = ContextVar("wait_send", default=None)
+
+
+async def _post(city: City, to: str, payload: str) -> None:
+    msg_id = await city.say(to, payload)
+    capture = _WAIT_SEND.get()
+    inbound = city.inbound
+    if capture is not None and capture[0] is city and isinstance(msg_id, str) and msg_id and inbound is not None:
+        # A push can arrive before history is visible. Keep the accepted command
+        # (for example a hold carrying consent or a report carrying its follow-up).
+        capture[1].append(Message(
+            "chat", city.agent_id, msg_id, need_id=inbound.need_id, conversation_id=inbound.conversation_id,
+            recipient=to, body={"text": payload},
+        ))
 
 
 async def _say(city: City, to: str, text: str, *, delivery_key: str = "") -> bool:
     payload = text[:2000]
     inbound = city.inbound
-    if to == LEDGER or inbound is None or not inbound.need_id:
+    if (to == LEDGER and not delivery_key) or inbound is None or not inbound.need_id:
         try:
-            await city.say(to, payload)
+            await _post(city, to, payload)
         except CapError:
             return False
         return True
@@ -715,7 +729,7 @@ async def _say(city: City, to: str, text: str, *, delivery_key: str = "") -> boo
     pending = _DELIVERING[key] = asyncio.get_running_loop().create_future()
     delivered = False
     try:
-        await city.say(to, payload)
+        await _post(city, to, payload)
         delivered = True
         _DELIVERED[key] = time.monotonic()
         return True
@@ -783,43 +797,71 @@ async def _until(
     key = (city.agent_id, need_id)
     waiters = _NEED_EVENTS.setdefault(key, set())
     waiters.add(waiter)
-    deadline = time.monotonic() + timeout
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
     fresh = chat
+    poll: asyncio.Task[list[Message]] | None = None
+    wake: asyncio.Task[bool] | None = None
     try:
-        if send is not None:
-            async with asyncio.timeout(max(0, deadline - time.monotonic())):
-                if not await send():
-                    return fresh
-        poll = refresh or (send is None and not waiter.event.is_set())
-        for attempt in range(_PULL_TRIES):
-            if poll and need_id is not None:
+        async with asyncio.timeout_at(deadline):
+            if send is not None:
+                accepted: list[Message] = []
+                token = _WAIT_SEND.set((city, accepted))
                 try:
-                    async with asyncio.timeout(max(0, deadline - time.monotonic())):
-                        history = await city.history(need_id=need_id)
-                    cached = [row for row in fresh if row.msg_id.startswith("cache:")]
-                    fresh = _merge_history(history, cached)
-                except (CapError, TimeoutError):
-                    pass
-            fresh = _merge_history(fresh, waiter.rows.values())
-            if ready(fresh):
-                break
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or attempt + 1 == _PULL_TRIES:
-                break
-            waiter.event.clear()
-            pause = min(_PULL_PAUSE * (2 ** min(attempt, 2)), 0.8, remaining)
-            try:
-                await asyncio.wait_for(waiter.event.wait(), timeout=pause)
-                poll = False
-            except TimeoutError:
-                poll = True
-        return fresh
+                    posted = await send()
+                finally:
+                    _WAIT_SEND.reset(token)
+                fresh = _merge_history(fresh, accepted)
+                if not posted:
+                    return fresh
+            started = loop.time()
+            budget = max(0.0, deadline - started)
+            grace = min(_PULL_PAUSE, _PUSH_GRACE, budget / 4)
+            # Reconcile once early for history-only relays, then spread the
+            # remaining reads across the deadline while continuing to listen.
+            pulls = iter(
+                started + (
+                    max(grace, budget * 0.8 * attempt / max(1, _PULL_TRIES - 1)) if _PULL_PAUSE else 0
+                )
+                for attempt in range(_PULL_TRIES if need_id is not None else 0)
+            )
+            next_pull = next(pulls, None)
+            reconciled = False
+            while True:
+                if waiter.rows:
+                    fresh = _merge_history(fresh, waiter.rows.values())
+                if (not refresh or waiter.rows or reconciled) and ready(fresh):
+                    return fresh
+                if poll is not None and poll.done():
+                    try:
+                        fresh = _merge_history(poll.result(), fresh)
+                    except (CapError, TimeoutError):
+                        pass
+                    poll = None
+                    reconciled = True
+                    continue
+                if poll is None and next_pull is not None and loop.time() >= next_pull:
+                    poll = asyncio.create_task(city.history(need_id=need_id))
+                    next_pull = next(pulls, None)
+                if poll is None and next_pull is None and not _PULL_PAUSE:
+                    return fresh
+                if wake is None or wake.done():
+                    waiter.event.clear()
+                    wake = asyncio.create_task(waiter.event.wait())
+                active = (wake, poll) if poll is not None else (wake,)
+                pause = max(0.0, next_pull - loop.time()) if poll is None and next_pull is not None else None
+                await asyncio.wait(active, timeout=pause, return_when=asyncio.FIRST_COMPLETED)
     except TimeoutError:
-        return fresh
+        return _merge_history(fresh, waiter.rows.values())
     finally:
         waiters.remove(waiter)
         if not waiters:
             _NEED_EVENTS.pop(key, None)
+        tasks = [task for task in (wake, poll) if task is not None]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def _await_line(
@@ -830,7 +872,8 @@ async def _await_line(
     token: str,
     *,
     op: str,
-    alternate_token: str = "",
+    refusal_token: str = "",
+    matches_success: Callable[[Message], bool] | None = None,
     send: Callable[[], Awaitable[bool]] | None = None,
 ) -> tuple[Message, list[Message]] | None:
     """Wait for a correlated transaction response, including a new refusal."""
@@ -844,11 +887,11 @@ async def _await_line(
         if row.msg_id in known and (send is not None or act == "refused"):
             return False
         if act == head:
-            return token in tokens or bool(alternate_token and alternate_token in tokens)
+            return matches_success(row) if matches_success else token in tokens
         if not _refuses(row.text, op):
             return False
         refusal = fields_of(row.text)
-        for expected in (token, alternate_token):
+        for expected in (token, refusal_token):
             key, sep, value = expected.partition("=")
             if sep and key in refusal and refusal[key] != value:
                 return False
@@ -856,7 +899,7 @@ async def _await_line(
 
     fresh = await _until(
         city, need_id, chat, lambda rows: any(map(matches, rows)),
-        accept=matches, send=send, refresh=True,
+        accept=matches, send=send,
     )
     hit = next((row for row in reversed(fresh) if matches(row)), None)
     return (hit, fresh) if hit is not None else None
@@ -963,7 +1006,7 @@ async def _ledger_data(
                    recipient=city.agent_id, body=reply.body, sent_at=reply.sent_at)
 
 
-def _rx(need_id: str | None, msg_id: str, *, suffix_tag: str = "") -> str:
+def _legacy_rx(need_id: str | None, msg_id: str, *, suffix_tag: str = "") -> str:
     base = (need_id or msg_id or "CASE").upper()
     base = "".join(ch if ch.isalnum() or ch == "-" else "-" for ch in base).strip("-")
     tag = "".join(ch if ch.isalnum() or ch == "-" else "-" for ch in suffix_tag.upper()).strip("-")
@@ -977,6 +1020,39 @@ def _rx(need_id: str | None, msg_id: str, *, suffix_tag: str = "") -> str:
         suffix = (suffix + "0000")[:4]
     number = "prescription_number-" + suffix[:40]
     return number if _RX.fullmatch(number) else "prescription_number-CASE"
+
+
+def _rx(need_id: str | None, msg_id: str, *, suffix_tag: str = "") -> str:
+    raw = need_id or msg_id or "CASE"
+    base = raw.upper()
+    uuid = re.fullmatch(r"[A-F0-9]{8}(?:-[A-F0-9]{4}){3}-[A-F0-9]{12}", base)
+    if (
+        need_id and not suffix_tag and raw.isascii() and (raw == base or uuid)
+        and not base.startswith(("MACH-", "FU-")) and base != "CASE" and base == base.strip("-")
+        # Four-character IDs ending in zero may already be a padded short ID.
+        and (len(base) != 4 or not base.endswith("0"))
+        and re.fullmatch(r"[A-Z0-9-]{4,40}", base)
+    ):
+        return f"prescription_number-{base}"
+
+    # Keep the raw ID and its source in the digest. Normalization, padding and
+    # truncation can collapse different need IDs into the same prescription.
+    source = "need" if need_id else "message"
+    digest = hashlib.sha256(f"{source}\0{raw}\0{suffix_tag}".encode()).hexdigest().upper()
+    return f"prescription_number-MACH-{digest[:35]}"
+
+
+def _known_gp_rx(chat: list[Message], agent: str, citizen: str, number: str, legacy: str) -> str:
+    if number == legacy:
+        return number
+    for row in reversed(chat):
+        if row.sender != agent or row.recipient != LEDGER or first_word(row.text) != "prescribe":
+            continue
+        fields = fields_of(row.text)
+        known = fields.get("prescription_number")
+        if fields.get("patient") == citizen and known in {number, legacy}:
+            return known
+    return number
 
 
 def _service_language(value: str) -> str:
@@ -1487,11 +1563,12 @@ def _gp_asked_red_flag(chat: list[Message], agent: str, citizen: str) -> bool:
     return False
 
 
-def _gp_renewal_number(need_id: str | None, msg_id: str, old_number: str) -> str:
+def _gp_renewal_number(need_id: str | None, msg_id: str, old_number: str, *, legacy: bool = False) -> str:
+    generate = _legacy_rx if legacy else _rx
     tag = hashlib.sha256(f"{old_number}:{need_id or msg_id}".encode()).hexdigest()[:6]
-    new_number = _rx(need_id, msg_id, suffix_tag=f"R{tag}")
+    new_number = generate(need_id, msg_id, suffix_tag=f"R{tag}")
     if new_number == old_number:
-        new_number = _rx(msg_id, need_id or "REN", suffix_tag="REN")
+        new_number = generate(msg_id, need_id or "REN", suffix_tag="REN")
     return new_number
 
 
@@ -1509,6 +1586,8 @@ async def _gp_issue_renewal_from_reply(
     if not procedure or not priority:
         return False
     new_number = _gp_renewal_number(need_id, msg_id, old_number)
+    legacy_number = _gp_renewal_number(need_id, msg_id, old_number, legacy=True)
+    new_number = _known_gp_rx(chat, city.agent_id, citizen, new_number, legacy_number)
     token = f"prescription_number={new_number}"
     agent = city.agent_id
     if _we(chat, agent, token, to=citizen, word="prescription"):
@@ -1592,9 +1671,16 @@ def _replied_after(chat: list[Message], agent: str, message: Message) -> bool:
     return any(row.sender == agent and row.recipient == message.sender for row in chat[idx + 1:])
 
 
+_SYMPTOM_RESULTS: OrderedDict[tuple[str, str | None, str], tuple[float, str | None]] = OrderedDict()
+
+
 async def _classify_symptom(city: City, message: Message) -> str | None:
     if not message.text or not hasattr(city, "llm"):
         return None
+    key = (city.agent_id, message.need_id, message.msg_id)
+    cached = _SYMPTOM_RESULTS.get(key)
+    if cached is not None and time.monotonic() - cached[0] < _DELIVERY_TTL:
+        return cached[1]
     instruction = (
         "Classify the citizen's current text as exactly one label. "
         "EMERGENCY for present chest pain, breathing difficulty, loss of consciousness, or sudden leg weakness; "
@@ -1615,7 +1701,15 @@ async def _classify_symptom(city: City, message: Message) -> str | None:
         return None
     content = reply.get("content")
     code = content.strip() if isinstance(content, str) else ""
-    return code if code == "EMERGENCY" or code in _PROTOCOLS else None
+    if code not in {"NONE", "EMERGENCY"} and code not in _PROTOCOLS:
+        return None
+    result = None if code == "NONE" else code
+    # Cache the classification only for redelivery of the same City envelope.
+    _SYMPTOM_RESULTS[key] = (time.monotonic(), result)
+    _SYMPTOM_RESULTS.move_to_end(key)
+    if len(_SYMPTOM_RESULTS) > _SENT_NEEDS:
+        _SYMPTOM_RESULTS.popitem(last=False)
+    return result
 
 
 async def _gp(city: City, message: Message, chat: list[Message]) -> None:
@@ -1686,7 +1780,10 @@ async def _gp(city: City, message: Message, chat: list[Message]) -> None:
         if await _gp_renewal(city, message, chat, old_number):
             return
 
-    number = _rx(message.need_id, message.msg_id)
+    number = _known_gp_rx(
+        chat, agent, message.sender, _rx(message.need_id, message.msg_id),
+        _legacy_rx(message.need_id, message.msg_id),
+    )
     token = f"prescription_number={number}"
     if _we(chat, agent, token, to=LEDGER, word="prescribe"):
         approved = _latest(chat, "prescribed", token)
@@ -2634,7 +2731,10 @@ async def _resume_bookings(agent: str) -> None:
             del _BOOKING_DEFERRED[key]
             ready.append(_advance(work.city, work.message, fixed=None, work=work))
     if ready:
-        await asyncio.gather(*ready)
+        results = await asyncio.gather(*ready, return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
 
 
 async def _booking_turn(city: City, message: Message) -> None:
@@ -2896,15 +2996,20 @@ async def _partners(
         return []
     local, partner, district = _world_route(chat)
     if not (partner or district is not None):
-        routing = await _ledger_data(
-            city, need_id, chat, "world",
-            lambda row: row.sender == LEDGER and first_word(row.text) == "world"
-            and not _all_slot_pages([row]),
-            ttl=3, timeout=1,
+        routing, peers = await asyncio.gather(
+            _ledger_data(
+                city, need_id, chat, "world",
+                lambda row: row.sender == LEDGER and first_word(row.text) == "world"
+                and not _all_slot_pages([row]),
+                ttl=3, timeout=1,
+            ),
+            _peers_for(city, service),
         )
         if routing is not None:
-            local, partner, district = _world_route(_merge_history(chat, [routing]))
-    peers = await _peers_for(city, service)
+            chat = _merge_history(chat, [routing])
+            local, partner, district = _world_route(chat)
+    else:
+        peers = await _peers_for(city, service)
     eligible = [
         peer for peer in peers if peer.agent_id not in local | {city.agent_id}
         and (district is None or peer.district == district)
@@ -3198,9 +3303,24 @@ async def _answer_partner_search(
         return f"cancel reason=no_availability {request_token}"
     chat = await _availability(city, message, chat, procedure)
     now = _agenda_now(chat)
+    scoped_missing = False
     if now is not None:
+        deadline = _priority_deadline(now, priority)
+        slot_pages = _all_slot_pages(chat)
+        scoped = None
+        if deadline is not None and any(_page(page)[1] > _MAX_PAGE for page in slot_pages):
+            first_day, last_day = _agenda_local(now).date(), _agenda_local(deadline).date()
+            dates = [first_day + timedelta(days=i) for i in range((last_day - first_day).days + 1)]
+            days = [date.isoformat() for date in dates if date.weekday() < 5]
+            # Reserve time for the unfiltered fallback if the Ledger cannot resolve the day filter.
+            try:
+                async with asyncio.timeout(_PARTNER_RESPONSE_SECONDS / 2):
+                    scoped = await _world_days(city, message, chat, procedure, days, refresh=False)
+            except TimeoutError:
+                pass
+            scoped_missing = scoped is None
         fetched_pages: set[int] = set()
-        for _ in range(_MAX_PAGE):
+        for _ in range(_MAX_PAGE if scoped is None else 0):
             slot_pages = _all_slot_pages(chat)
             page_nums = [_page(p) for p in slot_pages]
             fetched_pages.update(p for p, _ in page_nums)
@@ -3210,6 +3330,7 @@ async def _answer_partner_search(
                 lines, now=now, priority=priority, lang=criteria.get("lang", ""),
                 procedure=procedure, facility=agent, doctors=_world_doctors(chat),
                 facilities=_world_facilities(chat), wheelchair=criteria.get("wheelchair") == "true",
+                deadline=deadline,
             )
             verified = [slot for slot in slots if slot.get("language_unverified") != "true"]
             if len(verified) >= _OFFER_LIMIT:
@@ -3218,7 +3339,12 @@ async def _answer_partner_search(
             if not replies:
                 break
             chat = _merge_history(chat, replies)
-        lines = [line for page in _all_slot_pages(chat) for line in page.splitlines()]
+        if scoped is not None:
+            chat = _merge_history(chat, scoped)
+            slot_pages = [row.text for row in scoped]
+        else:
+            slot_pages = _all_slot_pages(chat)
+        lines = [line for page in slot_pages for line in page.splitlines()]
         chat = await _booking_metadata(
             city, message, chat, lines, procedure, lang=criteria.get("lang", ""),
             gender=None, facility=agent, wheelchair=criteria.get("wheelchair") == "true",
@@ -3227,7 +3353,7 @@ async def _answer_partner_search(
         slots = fitting(
             lines, now=_agenda_now(chat) or now, priority=priority, lang=criteria.get("lang", ""),
             procedure=procedure, facility=agent, doctors=doctors, facilities=_world_facilities(chat),
-            wheelchair=criteria.get("wheelchair") == "true",
+            wheelchair=criteria.get("wheelchair") == "true", deadline=deadline,
         )
         batch = _diverse_offers(slots, gender=None, days=None, doctors=doctors)
         offers: list[str] = []
@@ -3240,7 +3366,7 @@ async def _answer_partner_search(
                 offers.append(line)
         if offers:
             return "\n".join(offers)
-    reason = "no_availability" if now is not None and _latest_slots(chat) is not None else "facility_unavailable"
+    reason = "no_availability" if not scoped_missing and now is not None and _latest_slots(chat) is not None else "facility_unavailable"
     return f"cancel reason={reason} {request_token}"
 
 
@@ -3294,7 +3420,14 @@ async def _advance(
         if work is None and _BOOKING_TURN.get() and message.need_id:
             work = saved or _BookingWork(city, message)
             work.city, work.message = city, message
-        fresh = await _case_history(city, message) if chat is None else chat
+        try:
+            fresh = await _case_history(city, message) if chat is None else chat
+        except Exception:
+            if work is not None and work.waiting:
+                # A redelivered push can retry the scoped read without losing
+                # the completed lookups or replaying a booking already resumed.
+                _BOOKING_DEFERRED[key] = work
+            raise
         token = _BOOKING_WORK.set(work)
         try:
             while True:
@@ -3854,7 +3987,8 @@ async def _read_p2(city: City, message: Message, chat: list[Message]) -> bool | 
     reply = await _ledger_data(
         city, message.need_id, chat, "rules",
         lambda row: row.sender == LEDGER and first_word(row.text) == "rules",
-        ttl=3, timeout=2, refresh=True,
+        # Authorization to share data cannot rely on an earlier "P2 off" sample.
+        ttl=0, timeout=2, refresh=True,
     )
     if reply is None:
         return None
@@ -3883,11 +4017,18 @@ def _current_offer(chat: list[Message], agent: str, citizen: str, offer_id: str)
             seen_waiting.add(option["offer_id"])
             if position > index:
                 batch, index = row, position
-    if batch is None or any(
-        row.sender == agent and row.recipient == citizen and first_word(row.text) == "cancel"
-        and fields_of(row.text).get("offer_id") == offer_id for row in chat[index + 1:]
-    ):
+    if batch is None:
         return {}
+    for row in chat[index + 1:]:
+        if not _is_later(batch, row):
+            continue
+        if row.sender == agent and row.recipient == citizen and first_word(row.text) == "cancel":
+            if fields_of(row.text).get("offer_id") == offer_id:
+                return {}
+        elif row.sender == citizen and row.recipient == agent and understood(row).type == "cancel":
+            cancelled = _citizen_fields(row).get("offer_id")
+            if not cancelled or cancelled == offer_id:
+                return {}
     return next((option for option in _offer_options(batch.text) if option["offer_id"] == offer_id), {})
 
 
@@ -4311,29 +4452,24 @@ async def _on_confirm(
 
     book_here = hold_self or facility == agent
     if book_here:
-        hold_chat = chat
+        already_held = any(
+            row.sender == agent and row.recipient == LEDGER and first_word(row.text) == "hold"
+            and f"slot_id={slot}" in row.text.split()
+            and (not request_id or f"consent_ref={consent}" in row.text.split())
+            for row in chat
+        )
+        if already_held:
+            await _finish_hold(city, message, chat, slot, hold_self=hold_self)
+            return
+        parts = ["hold", f"slot_id={slot}", f"citizen={citizen}"]
+        if number:
+            parts.append(f"prescription_number={number}")
+        parts.extend((f"consent_ref={consent}", f"offer_id={offer_id}"))
         if request_id:
-            hold_chat = [
-                row for row in chat if row.sender != agent or first_word(row.text) != "hold"
-                or fields_of(row.text).get("consent_ref") == consent
-            ]
-        send = None
-        if not _we(hold_chat, agent, f"slot_id={slot}", to=LEDGER, word="hold"):
-            parts = ["hold", f"slot_id={slot}"]
-            if citizen:
-                parts.append(f"citizen={citizen}")
-            if number:
-                parts.append(f"prescription_number={number}")
-            parts.extend((f"consent_ref={consent}", f"offer_id={offer_id}"))
-            if request_id:
-                parts.append(f"request_id={request_id}")
-            send = partial(_say, city, LEDGER, " ".join(parts))
-        try:
-            async with asyncio.timeout(8):
-                await _finish_booking(city, message, chat, slot, hold_self=hold_self, send=send)
-        except TimeoutError:
-            # A later Ledger event can still complete a hold already underway.
-            _LOG.info("care.booking.awaiting_ledger")
+            parts.append(f"request_id={request_id}")
+        command = " ".join(parts)
+        await _finish_hold(city, message, chat, slot, hold_self=hold_self,
+                           send=partial(_say, city, LEDGER, command, delivery_key=command))
         return
     if not facility or not citizen:
         return
@@ -4554,7 +4690,7 @@ async def _facility(
 ) -> None:
     head = first_word(message.text)
     if message.sender == LEDGER and head == "held":
-        await _on_held(city, message, chat)
+        await _on_held(city, message, chat, hold_self=hold_self)
     elif message.sender == LEDGER and head == "committed":
         await _on_committed(city, message, chat)
     elif message.sender == LEDGER and any(_refuses(message.text, op) for op in ("hold", "commit")):
@@ -4666,92 +4802,100 @@ def _our_commit(chat: list[Message], agent: str, hold_id: str) -> bool:
     return False
 
 
-def _latest_hold(chat: list[Message], agent: str) -> tuple[str, str | None]:
-    consent = ""
-    number: str | None = None
-    for row in chat:
-        if row.sender != agent or not row.text.strip().startswith("hold "):
-            continue
-        fields = fields_of(row.text)
-        consent = fields.get("consent_ref", consent)
-        number = fields.get("prescription_number") or number
-    return consent, number
-
-
-async def _finish_booking(
+async def _finish_hold(
     city: City, message: Message, chat: list[Message], slot: str, *, hold_self: bool,
     send: Callable[[], Awaitable[bool]] | None = None,
 ) -> None:
-    """Hold is in the mailbox. Read the held line and commit before this turn ends."""
-
     found = await _await_line(city, message.need_id, chat, "held", f"slot_id={slot}", op="hold", send=send)
     if found is None:
-        _LOG.info("care.held.missing", extra={"need_id": (message.need_id or "")[:48]})
         return
     reply, fresh = found
     if first_word(reply.text) == "refused":
         await _on_refused(city, reply, fresh, hold_self=hold_self)
-        return
-    hold_id = fields_of(reply.text).get("hold_id", "")
-    if not hold_id:
-        return
-    done = await _await_line(
-        city, message.need_id, fresh, "committed", f"hold_id={hold_id}",
-        op="commit", alternate_token=f"booking_id={hold_id}",
-        send=None if _our_commit(fresh, city.agent_id, hold_id) else partial(_on_held, city, reply, fresh),
-    )
-    if done is None:
-        _LOG.info("care.commit.missing", extra={"need_id": (message.need_id or "")[:48]})
-        return
-    reply, fresh = done
-    if first_word(reply.text) == "committed":
-        await _on_committed(city, reply, fresh)
-        return
-    if first_word(reply.text) == "refused":
-        await _on_refused(city, reply, fresh, hold_self=hold_self)
+    else:
+        await _on_held(city, reply, fresh, hold_self=hold_self)
 
 
-async def _on_held(city: City, message: Message, chat: list[Message]) -> bool:
+def _committed_hold(chat: list[Message], agent: str, reply: Message, *, pending: str = "") -> str:
+    fields = fields_of(reply.text)
+    explicit = fields.get("hold_id")
+    booking_id = fields.get("booking_id", "")
+    slot = fields.get("slot_id")
+    commits = {
+        hold_id for row in chat
+        if row.sender == agent and row.recipient == LEDGER
+        and first_word(row.text) == "commit" and _is_later(row, reply)
+        and (hold_id := fields_of(row.text).get("hold_id"))
+    }
+    if pending:
+        commits.add(pending)
+    if explicit:
+        return explicit if explicit in commits else ""
+    if booking_id in commits:
+        return booking_id
+    candidates = []
+    for hold_id in commits:
+        held_slot = _hold_slot(chat, agent, hold_id)
+        if held_slot and (not slot or held_slot == slot):
+            candidates.append(hold_id)
+    return candidates[0] if len(candidates) == 1 else ""
+
+
+async def _on_held(
+    city: City, message: Message, chat: list[Message], *, hold_self: bool,
+) -> None:
     fields = fields_of(message.text)
     hold_id = fields.get("hold_id", "")
     slot = fields.get("slot_id", "")
     if not hold_id or not slot:
-        _LOG.info("care.held.skip", extra={"head": first_word(message.text)[:40]})
-        return False
-    if _our_commit(chat, city.agent_id, hold_id):
-        return True
-    _, consent, number = _booking_of(chat, city.agent_id, slot)
+        return
     sent_hold = next((
         fields_of(row.text) for row in reversed(chat)
         if row.sender == city.agent_id and row.recipient == LEDGER
         and first_word(row.text) == "hold" and fields_of(row.text).get("slot_id") == slot
+        and _is_later(row, message)
     ), {})
-    consent = sent_hold.get("consent_ref") or consent
-    number = sent_hold.get("prescription_number") or number
+    consent = sent_hold.get("consent_ref")
     if not consent:
-        consent, held_number = _latest_hold(chat, city.agent_id)
-        number = number or held_number
-    if not consent:
-        _LOG.info("care.held.noconsent")
-        return False
-    parts = [
-        "commit",
-        f"hold_id={hold_id}",
-        f"consent_ref={consent}",
-        f"fence={fields.get('fence', '1')}",
-    ]
-    if number:
-        parts.append(f"prescription_number={number}")
-    return await _say(city, LEDGER, " ".join(parts))
+        return
+    send = None
+    if not _our_commit(chat, city.agent_id, hold_id):
+        parts = ["commit", f"hold_id={hold_id}", f"consent_ref={consent}", f"fence={fields.get('fence', '1')}"]
+        if sent_hold.get("prescription_number"):
+            parts.append(f"prescription_number={sent_hold['prescription_number']}")
+        send = partial(_say, city, LEDGER, " ".join(parts), delivery_key=f"commit:{hold_id}")
+
+    def matches(row: Message) -> bool:
+        reply_slot = fields_of(row.text).get("slot_id")
+        return (
+            (not reply_slot or reply_slot == slot) and _is_later(message, row)
+            and _committed_hold(chat, city.agent_id, row, pending=hold_id) == hold_id
+        )
+
+    found = await _await_line(
+        city, message.need_id, chat, "committed", f"hold_id={hold_id}", op="commit",
+        refusal_token=f"slot_id={slot}", matches_success=matches, send=send,
+    )
+    if found is None:
+        return
+    reply, fresh = found
+    if first_word(reply.text) == "refused":
+        await _on_refused(city, reply, fresh, hold_self=hold_self)
+    else:
+        await _on_committed(city, reply, fresh)
 
 
 async def _on_committed(city: City, message: Message, chat: list[Message]) -> None:
     fields = fields_of(message.text)
     booking_id = fields.get("booking_id", "")
     ledger_ref = fields.get("ledger_ref", "")
-    if not booking_id or not ledger_ref:
+    hold_id = _committed_hold(chat, city.agent_id, message)
+    if not booking_id or not ledger_ref or not hold_id:
         return
-    slot = fields.get("slot_id") or _hold_slot(chat, city.agent_id, fields.get("hold_id", ""))
+    held_slot = _hold_slot(chat, city.agent_id, hold_id)
+    slot = fields.get("slot_id") or held_slot
+    if held_slot and slot != held_slot:
+        return
     sender, _, _ = _booking_of(chat, city.agent_id, slot) if slot else ("", "", None)
     target = sender or _citizen(chat)
     if not target:
@@ -4947,31 +5091,56 @@ async def _resume_follow_up(city: City, reply: Message, chat: list[Message]) -> 
         and fields_of(row.text).get("prescription_number") == number
         and fields_of(row.text).get("follow_up_of")
     ), None)
-    if request is None:
+    if request is None or not _is_later(request, reply):
         return
-    citizen = fields_of(request.text).get("patient")
-    response = next((row for row in reversed(chat) if row.sender == citizen), None)
-    if response is not None:
-        await _report_consent(city, response, chat)
-
-
-async def _report_consent(city: City, message: Message, chat: list[Message]) -> None:
-    for row in reversed(chat):
-        if row.sender != city.agent_id or row.recipient != message.sender:
+    fields = fields_of(request.text)
+    citizen, booking_id = fields.get("patient"), fields["follow_up_of"]
+    earlier = chat[:chat.index(request)]
+    question = next((
+        row for row in reversed(earlier)
+        if row.sender == city.agent_id and row.recipient == citizen
+        and first_word(row.text) == "consent" and fields_of(row.text).get("purpose") == "report_sharing"
+        and fields_of(row.text).get("booking_id") == booking_id
+    ), None)
+    if question is None:
+        return
+    # Recover the decision that preceded the follow-up write. Messages received
+    # while waiting for the Ledger must not replace an already supplied consent.
+    for response in earlier[earlier.index(question) + 1:]:
+        if response.sender != citizen or response.recipient != city.agent_id or not _is_later(question, response):
             continue
-        if first_word(row.text) == "consent" and fields_of(row.text).get("purpose") == "report_sharing":
-            booking_id = fields_of(row.text).get("booking_id")
-            break
-    else:
+        act = understood(response).type
+        fields = _citizen_fields(response)
+        if act not in {"consent", "need.request", "data.response"} or fields.get("booking_id") not in (None, booking_id):
+            continue
+        if act == "consent" and fields.get("purpose") not in (None, "report_sharing"):
+            continue
+        await _report_consent(city, response, chat, booking_id=booking_id)
         return
+
+
+async def _report_consent(
+    city: City, message: Message, chat: list[Message], *, booking_id: str | None = None,
+) -> None:
+    if booking_id is None:
+        for row in reversed(chat):
+            if row.sender != city.agent_id or row.recipient != message.sender:
+                continue
+            if first_word(row.text) == "consent" and fields_of(row.text).get("purpose") == "report_sharing":
+                booking_id = fields_of(row.text).get("booking_id")
+                break
     if not booking_id:
         return
     token = f"booking_id={booking_id}"
     if _we(chat, city.agent_id, token, to=LEDGER, word="report"):
         return
     fields = fields_of(message.text)
+    if fields.get("booking_id") not in (None, booking_id):
+        return
     consent = ""
-    if first_word(message.text) == "consent" and fields.get("purpose", "report_sharing") == "report_sharing":
+    if first_word(message.text) == "consent":
+        if fields.get("purpose", "report_sharing") != "report_sharing":
+            return
         consent = fields.get("consent_ref", "")
     report = f"report {token} outcome_code=VISIT"
     if _needs_follow_up(chat, message.sender, booking_id):
