@@ -324,6 +324,13 @@ def role_of() -> str:
     return _card_role(text)
 
 
+async def _case_history(city: City, message: Message) -> list[Message]:
+    """Read only this need's mailbox history; never scan the entire inbox when ``need_id`` is absent."""
+    if not message.need_id:
+        return [message]
+    return await city.history(need_id=message.need_id)
+
+
 async def main(need: Need, city: City) -> None:
     message = city.inbound
     if message is None:
@@ -338,11 +345,15 @@ async def main(need: Need, city: City) -> None:
         or understood(message).body.get("is_emergency") is True
         or _analyze_red_flags(text)[0]
     ):
-        case = await city.history(need_id=message.need_id)
+        case = await _case_history(city, message)
         await _send_emergency(city, message, case)
         return
     if _is_clinical_request(text):
         raise OutOfScope()
+    street = _own_street(city)
+    if street and _asks_address(message):
+        await city.say(message.sender, f"address={street}")
+        return
     role = role_of()
     procedure = {"hospital": "VIS-FIS", "specialist_care": "VIS-CARD", "family_counseling": "CONS-GIN"}.get(role)
     if procedure and message.sender.startswith("agent:") and first_word(message.text) == "need.request":
@@ -354,7 +365,7 @@ async def main(need: Need, city: City) -> None:
         return
     key = (city.agent_id, message.need_id or message.msg_id)
     async with _case_gate(_TURN_GATES, key):
-        case = await city.history(need_id=message.need_id)
+        case = await _case_history(city, message)
         await handle(role, city, message, case)
 
 
@@ -635,7 +646,7 @@ async def _until(
                     return fresh
         poll = refresh or (send is None and not waiter.event.is_set())
         for attempt in range(_PULL_TRIES):
-            if poll:
+            if poll and need_id is not None:
                 try:
                     async with asyncio.timeout(max(0, deadline - time.monotonic())):
                         history = await city.history(need_id=need_id)
@@ -2332,7 +2343,7 @@ async def _advance(
 ) -> None:
     need_key = message.need_id or message.msg_id
     async with _case_gate(_GATES, (city.agent_id, need_key)):
-        fresh = await city.history(need_id=message.need_id)
+        fresh = await _case_history(city, message)
         await _advance_alone(city, message, fresh, need_key, fixed=fixed)
 
 
