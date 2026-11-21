@@ -1,5 +1,8 @@
 """Booking Centre regressions. Run with unittest using the City SDK interpreter."""
+import asyncio
 import importlib.util
+import time
+from collections import Counter
 import unittest
 from itertools import count
 from pathlib import Path
@@ -14,8 +17,8 @@ CITIZEN = "citizen:example"
 SEQUENCE = count(1)
 
 
-def load_brain():
-    spec = importlib.util.spec_from_file_location("booking_brain", BRAIN)
+def load_brain(path=BRAIN):
+    spec = importlib.util.spec_from_file_location("booking_brain", path)
     brain = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(brain)
     return brain
@@ -83,11 +86,20 @@ class MatchingTests(unittest.TestCase):
             slot("unrelated", "different", extra="doctor_lang=it/fr"),
         ]
         result = self.fit(rows, lang="ka")
-        self.assertEqual([option["slot_id"] for option in result], ["rare", "h3"])
+        self.assertEqual([option["slot_id"] for option in result], ["rare"])
         self.assertNotIn("language_unverified", result[0])
-        self.assertEqual(result[1]["language_unverified"], "true")
-        self.assertEqual(result[1]["doctor_lang"], "it")
-        self.assertNotIn("*", result[1]["languages"])
+        farsi = self.fit(rows, lang="fa")
+        self.assertEqual([option["slot_id"] for option in farsi], ["h3"])
+        self.assertEqual(farsi[0]["doctor_lang"], "it/fa")
+        self.assertEqual(farsi[0]["doctor_gender"], "m")
+        self.assertNotIn("language_unverified", farsi[0])
+
+    def test_verified_brera_accessibility_and_ledger_override(self):
+        row = slot("A", "asst-brera-h3").replace(FACILITY, "agent:ndrnnjwxttmb")
+        result = self.fit([row], lang="fa", wheelchair=True)
+        self.assertEqual(result[0]["wheelchair"], "true")
+        ledger = {"agent:ndrnnjwxttmb": {"wheelchair": "false"}}
+        self.assertEqual(self.fit([row], facilities=ledger, wheelchair=True), [])
 
     def test_partial_languages_are_not_a_wildcard(self):
         rows = [slot("A", extra="doctor_lang=it/*")]
@@ -339,6 +351,246 @@ class BookingTests(unittest.IsolatedAsyncioTestCase):
         planned = Mailbox(priority="P", slots=0)
         await planned.start()
         self.assertTrue(any("waiting_list=true" in row.text and "priority=P" in row.text for row in planned.rows))
+
+
+BRERA_HOSPITAL = "agent:ndrnnjwxttmb"
+PARTNER = "agent:red"
+
+
+class PushCity:
+    """In-memory Relay and Ledger. Delivery and scoped history are independent."""
+
+    def __init__(self, brain_path=BRAIN):
+        self.brain_path = brain_path
+        self.agents = {}
+        self.rows = []
+        self.history_reads = Counter()
+        self.writes = Counter()
+        self.pending = set()
+        self.ledger_latency = 0.012
+        self.refused_consent = set()
+        self.discoverable = []
+        self.lang = "fa"
+        self.auto_deliver_peers = False
+        self.llm_calls = []
+        self.push_reads = {}
+        self.llm_reply = "NONE"
+
+    def agent(self, identifier, role):
+        brain = load_brain(self.brain_path)
+        brain.role_of = lambda: role
+        self.agents[identifier] = brain
+        return brain
+
+    def add(self, sender, recipient, case, text):
+        message = Message("chat", sender, f"msg-{next(SEQUENCE)}", need_id=case,
+                          recipient=recipient, body={"text": text})
+        self.rows.append(message)
+        return message
+
+    async def dispatch(self, message):
+        agent = message.recipient
+
+        async def history(peer=None, *, need_id=None):
+            self.history_reads[(agent, message.msg_id)] += 1
+            return [
+                row for row in self.rows if agent in (row.sender, row.recipient)
+                and (need_id is None or row.need_id == need_id)
+                and (peer is None or peer in (row.sender, row.recipient))
+            ]
+
+        async def say(recipient, text, **kwargs):
+            row = self.add(agent, recipient, message.need_id, text)
+            self.writes[(recipient, text.split()[0])] += 1
+            if recipient == LEDGER:
+                self.pending.add(asyncio.create_task(self.answer(row)))
+            elif self.auto_deliver_peers and recipient in self.agents:
+                self.pending.add(asyncio.create_task(self.dispatch(row)))
+            return row.msg_id
+
+        async def find(service):
+            self.writes[("city", "find")] += 1
+            return self.discoverable
+
+        async def llm(messages):
+            self.llm_calls.append(messages)
+            return {"content": self.llm_reply}
+
+        city = SimpleNamespace(agent_id=agent, inbound=message, history=history, say=say, find=find, llm=llm)
+        need = SimpleNamespace(summary="", is_emergency=False)
+        await self.agents[agent].main(need, city)
+
+    async def answer(self, request):
+        await asyncio.sleep(self.ledger_latency)
+        brain = self.agents[request.sender]
+        text = request.text
+        act = brain.first_word(text)
+        data = brain.fields_of(text)
+        if act == "prescription":
+            reply = f"prescription prescription_number={data['prescription_number']} procedure=VIS-FIS priority=B state=issued"
+        elif act == "agenda":
+            reply = "agenda agenda_now=2026-11-23T09:00:00Z"
+        elif act == "world":
+            if "page" not in data:
+                reply = f"world\nfacility agent_id={BRERA_HOSPITAL}"
+            else:
+                facility = PARTNER if request.sender == PARTNER else BRERA_HOSPITAL
+                profile = (f"doctor_lang=it/{self.lang} doctor_gender=m"
+                           if facility == PARTNER else "")
+                doctor = "remote-doctor" if facility == PARTNER else "asst-brera-h3"
+                index = int(data["page"])
+                slots = [
+                    slot(f"S{index}-{i}", doctor, date=f"2026-11-2{2 + index}T{hour}:00:00Z", extra=profile)
+                    .replace(FACILITY, facility)
+                    for i, hour in enumerate(["10", "11", "12"])
+                ]
+                reply = "\n".join([f"world page={index}/2 procedure=VIS-FIS", *slots])
+        elif act == "catalogue":
+            reply = "catalogue"
+        elif act == "hold":
+            if data["consent_ref"] in self.refused_consent:
+                reply = "refused op=hold code=CONSENT_MISSING"
+            else:
+                reply = f"held slot_id={data['slot_id']} hold_id=bk-1 fence=1"
+        elif act == "commit":
+            reply = "committed hold_id=bk-1 booking_id=bk-1 ledger_ref=ledger-ref-1"
+        elif act == "prescribe":
+            reply = f"prescribed prescription_number={data['prescription_number']} procedure={data['procedure']} priority={data['priority']}"
+        else:
+            raise AssertionError(text)
+        row = self.add(LEDGER, request.sender, request.need_id, reply)
+        await self.dispatch(row)
+        self.push_reads[row.msg_id] = self.history_reads[(request.sender, row.msg_id)]
+
+    async def settle(self):
+        while self.pending:
+            pending, self.pending = self.pending, set()
+            await asyncio.gather(*pending)
+
+
+async def concurrent_bookings(path=BRAIN):
+    relay = PushCity(path)
+    brain = relay.agent(DESK, "booking_centre")
+    initial = [
+        relay.add(CITIZEN, DESK, f"need:parallel-{i}",
+                  f"need.request prescription_number=RX-{i} days=mon,tue gender=m Parla Farsi?")
+        for i in range(20)
+    ]
+    started = time.perf_counter()
+    await asyncio.gather(*(relay.dispatch(row) for row in initial))
+    await relay.settle()
+    elapsed = time.perf_counter() - started
+    offers = [row for row in relay.rows if row.sender == DESK and brain.first_word(row.text) == "offer"]
+    return relay, elapsed, offers
+
+
+class EventAndCacheTests(unittest.IsolatedAsyncioTestCase):
+    async def test_twenty_concurrent_bookings_share_queries_and_wake_on_push(self):
+        relay, elapsed, offers = await concurrent_bookings()
+        self.assertLess(elapsed, 1)
+        self.assertEqual(len(offers), 20)
+        self.assertEqual(len({row.need_id for row in offers}), 20)
+        self.assertEqual(relay.writes[(LEDGER, "catalogue")], 0)
+        self.assertEqual(relay.writes[(LEDGER, "agenda")], 1)
+        self.assertEqual(relay.writes[(LEDGER, "world")], 2)
+        self.assertEqual(relay.writes[("city", "find")], 1)
+        self.assertEqual(sum(relay.push_reads.values()), 0)
+        self.assertLessEqual(sum(relay.history_reads.values()), 40)
+        self.assertTrue(all("doctor_lang=it/fa" in row.text for row in offers))
+
+    async def test_offers_without_asking_preferences_and_invalidates_live_schedule(self):
+        relay = PushCity()
+        brain = relay.agent(DESK, "booking_centre")
+        case = "need:alternative"
+        initial = relay.add(CITIZEN, DESK, case, "need.request prescription_number=RX-1")
+        await relay.dispatch(initial)
+        await relay.settle()
+        first = brain._offer_groups(relay.rows, DESK, CITIZEN)
+        self.assertEqual(len(first), 1)
+        self.assertFalse(any("data.request" in row.text for row in relay.rows if row.sender == DESK))
+        world_before = relay.writes[(LEDGER, "world")]
+        preference = relay.add(CITIZEN, DESK, case, "Vorrei un altro orario, preferisco martedì.")
+        await relay.dispatch(preference)
+        await relay.settle()
+        self.assertGreater(relay.writes[(LEDGER, "world")], world_before)
+        self.assertEqual(relay.writes[(LEDGER, "agenda")], 2)
+
+    async def test_partner_requests_wake_waiter_and_internal_booking(self):
+        relay = PushCity()
+        relay.auto_deliver_peers = True
+        relay.lang = "ka"
+        desk = relay.agent(DESK, "booking_centre")
+        relay.agent(PARTNER, "hospital")
+        relay.discoverable = [SimpleNamespace(agent_id=PARTNER, district=7, address=None)]
+        case = "need:partner-search"
+        request = relay.add(CITIZEN, DESK, case, "need.request prescription_number=RX-1 lang=ka")
+        await asyncio.wait_for(relay.dispatch(request), timeout=1)
+        await relay.settle()
+        groups = desk._offer_groups(relay.rows, DESK, CITIZEN)
+        self.assertEqual(len(groups), 1)
+        option = desk._offer_options(groups[0].text)[0]
+        self.assertEqual(option["facility"], PARTNER)
+        self.assertEqual(option["doctor_lang"], "it/ka")
+        partner_offer = next(row for row in relay.rows if row.sender == PARTNER and row.recipient == DESK)
+        self.assertEqual(relay.history_reads[(DESK, partner_offer.msg_id)], 0)
+
+        local = relay.agent(BRERA_HOSPITAL, "hospital")
+        case = "need:internal"
+        internal = relay.add(DESK, BRERA_HOSPITAL, case,
+                             f"confirm facility={BRERA_HOSPITAL} offer_id=local slot_id=S-local "
+                             f"citizen={CITIZEN} consent_ref=booking-ref prescription_number=RX-LOCAL")
+        await relay.dispatch(internal)
+        await relay.settle()
+        receipt = [row for row in relay.rows if row.need_id == case and local.first_word(row.text) == "booking.receipt"]
+        self.assertEqual([row.recipient for row in receipt], [DESK, CITIZEN])
+        self.assertTrue(all("ledger_ref=ledger-ref-1" in row.text for row in receipt))
+
+    async def test_gp_fallback_prescription_push_and_semantic_dedup(self):
+        relay = PushCity()
+        relay.llm_reply = "SYM-BACK"
+        relay.agent("agent:gp", "gp")
+        request = relay.add(CITIZEN, "agent:gp", "need:gp", "Ho un fastidio poco chiaro.")
+        await asyncio.gather(relay.dispatch(request), relay.dispatch(request))
+        await relay.settle()
+        self.assertEqual(len(relay.llm_calls), 1)
+        receipts = [row for row in relay.rows if row.recipient == CITIZEN]
+        self.assertEqual(len(receipts), 1)
+        self.assertIn("Centro Prenotazioni", receipts[0].text)
+        self.assertEqual(relay.writes[(LEDGER, "prescribe")], 1)
+        self.assertEqual(sum(relay.push_reads.values()), 0)
+
+    async def test_partner_valid_or_missing_consent_and_ledger_refusal(self):
+        for consent in ("valid-ref", "", "denied-ref"):
+            with self.subTest(consent=consent):
+                relay = PushCity()
+                relay.refused_consent.add("denied-ref")
+                brain = relay.agent(BRERA_HOSPITAL, "hospital")
+                case = "need:external-confirm"
+                relay.add(PARTNER, BRERA_HOSPITAL, case,
+                          "need.request service_type=hospital.physiatry procedure=VIS-FIS priority=B request_id=R")
+                relay.add(BRERA_HOSPITAL, PARTNER, case,
+                          f"offer offer_id=O slot_id=S doctor_id=asst-brera-h3 facility={BRERA_HOSPITAL} "
+                          "procedure=VIS-FIS agenda_date=2026-11-23T11:00:00Z request_id=R")
+                ref = f" consent_ref={consent}" if consent else ""
+                confirm = relay.add(PARTNER, BRERA_HOSPITAL, case,
+                                    f"confirm offer_id=O slot_id=S citizen={CITIZEN} prescription_number=RX-1{ref}")
+                await relay.dispatch(confirm)
+                await relay.settle()
+                questions = [row for row in relay.rows if row.recipient == CITIZEN and row.text.startswith("consent ")]
+                self.assertEqual(len(questions), 0 if consent == "valid-ref" else 1)
+                if questions:
+                    self.assertEqual(relay.writes[(LEDGER, "hold")], 1 if consent == "denied-ref" else 0)
+                    self.assertEqual(relay.writes[(PARTNER, "booking.receipt")], 0)
+                    granted = relay.add(CITIZEN, BRERA_HOSPITAL, case,
+                                        "consent purpose=cross_asst offer_id=O consent_ref=fresh-ref")
+                    await relay.dispatch(granted)
+                    await relay.settle()
+                receipts = [row for row in relay.rows if row.recipient == PARTNER and
+                            brain.first_word(row.text) == "booking.receipt"]
+                self.assertEqual(len(receipts), 1)
+                self.assertIn("booking_id=bk-1 ledger_ref=ledger-ref-1", receipts[0].text)
+                self.assertFalse(any("welcome_booking" in row.text for row in relay.rows))
+                self.assertEqual(sum(relay.push_reads.values()), 0)
 
 
 if __name__ == "__main__":
