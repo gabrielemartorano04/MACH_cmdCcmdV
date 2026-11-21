@@ -169,17 +169,7 @@ async def _gp_issue_renewal_from_reply(
     new_number = _gp_renewal_number(need_id, msg_id, old_number)
     legacy_number = _gp_renewal_number(need_id, msg_id, old_number, legacy=True)
     new_number = _known_gp_rx(chat, city.agent_id, citizen, new_number, legacy_number)
-    token = f"prescription_number={new_number}"
-    agent = city.agent_id
-    if _we(chat, agent, token, to=citizen, word="prescription"):
-        return True
-    approved = _latest(chat, "prescribed", token)
-    if approved is not None:
-        await _announce(city, approved, chat, agent)
-        return True
-    if _we(chat, agent, token, to=LEDGER, word="prescribe"):
-        return True
-    await _say(city, LEDGER, f"prescribe patient={citizen} procedure={procedure} priority={priority} {token}")
+    await _issue_prescription(city, chat, citizen, new_number, procedure, priority)
     return True
 
 
@@ -213,29 +203,28 @@ async def _gp_renewal(
 
 async def _issue_prescription(
     city: City,
-    message: Message,
     chat: list[Message],
+    citizen: str,
     number: str,
     procedure: str,
     priority: str,
     *,
     symptom_code: str = "",
 ) -> None:
+    """Write the prescription to the Ledger, then tell the citizen in the same turn.
+
+    Waiting for the ``prescribed`` push cost a full city delivery round per citizen: the push now only
+    confirms what the citizen already has, and a refusal still reaches them through the Ledger branch.
+    """
     token = f"prescription_number={number}"
-    agent = city.agent_id
-    if _we(chat, agent, token, to=message.sender, word="prescription"):
+    if _we(chat, city.agent_id, token, to=LEDGER, word="prescribe"):
+        await _announce_issued(city, chat, number)
         return
-    approved = _latest(chat, "prescribed", token)
-    if approved is not None:
-        await _announce(city, approved, chat, agent)
-        return
-    if _we(chat, agent, token, to=LEDGER, word="prescribe"):
-        return
-    request = f"prescribe patient={message.sender} procedure={procedure} priority={priority} {token}"
+    request = f"prescribe patient={citizen} procedure={procedure} priority={priority} {token}"
     if symptom_code:
         request += f" symptom_code={symptom_code}"
-    # Let the inbound Ledger event finish the prescription in its own turn.
-    await _say(city, LEDGER, request)
+    if await _say(city, LEDGER, request):
+        await _send_prescription(city, chat, citizen, number, procedure, priority)
 
 
 def _replied_after(chat: list[Message], agent: str, message: Message) -> bool:
@@ -266,31 +255,16 @@ async def _gp(city: City, message: Message, chat: list[Message]) -> None:
                     )
             return
         if _refuses(message.text, "prescribe"):
-            ref_fields = fields_of(message.text)
-            number = ref_fields.get("prescription_number")
-            reason = (ref_fields.get("reason") or "").lower()
-            if "duplicate" in reason or "duplicate" in words(message.text):
-                # Duplicate means the Ledger already has this prescription: announce it to the citizen.
-                for row in reversed(chat):
-                    if row.sender != agent or row.recipient != LEDGER or first_word(row.text) != "prescribe":
-                        continue
-                    issued = fields_of(row.text)
-                    rx_num = number or issued.get("prescription_number", "")
-                    if not rx_num or (number and issued.get("prescription_number") != number):
-                        continue
-                    citizen = issued.get("patient", "")
-                    procedure = issued.get("procedure")
-                    priority = issued.get("priority")
-                    if not citizen.startswith("citizen:") or not procedure or not priority:
-                        continue
-                    token = f"prescription_number={rx_num}"
-                    if _we(chat, agent, token, to=citizen, word="prescription"):
-                        return
-                    citizen_text = next((r.text for r in reversed(chat) if r.sender == citizen), "")
-                    english = _reply_english(chat, citizen_text)
-                    text = _prescription_text(rx_num, procedure, priority, english=english)
-                    await _say(city, citizen, text, delivery_key=f"prescription:{rx_num}")
-                    return
+            number = fields_of(message.text).get("prescription_number")
+            if _duplicate_refusal(message.text):
+                # Duplicate means the Ledger already has this prescription: make sure the citizen has it.
+                rx_num = number or next((
+                    fields_of(row.text).get("prescription_number", "")
+                    for row in reversed(chat)
+                    if row.sender == agent and row.recipient == LEDGER and first_word(row.text) == "prescribe"
+                ), "")
+                if rx_num:
+                    await _announce_issued(city, chat, rx_num)
                 return
             citizen = next((
                 fields_of(row.text).get("patient", "")
@@ -306,8 +280,8 @@ async def _gp(city: City, message: Message, chat: list[Message]) -> None:
                 )
                 if not _exact(chat, agent, notice):
                     await _say(city, citizen, notice)
-        else:
-            await _announce(city, message, chat, agent)
+        elif first_word(message.text) == "prescribed" and (number := fields_of(message.text).get("prescription_number")):
+            await _announce_issued(city, chat, number, fields_of(message.text))
         return
     if not message.sender.startswith("citizen:"):
         return
@@ -352,17 +326,19 @@ async def _gp(city: City, message: Message, chat: list[Message]) -> None:
     )
     token = f"prescription_number={number}"
     if _we(chat, agent, token, to=LEDGER, word="prescribe"):
-        approved = _latest(chat, "prescribed", token)
-        if approved is not None:
-            await _announce(city, approved, chat, agent)
+        # A later message (or a lost "prescribed" push) must not leave the citizen without the number.
+        await _announce_issued(city, chat, number)
         return
 
-    intent = await _citizen_intent(city, message)
+    # The model is for what the keywords cannot settle: no symptom found, a doubtful red flag, or an
+    # answer to the heart question. A clear symptom with no red flag goes straight to the protocol.
+    needs_model = code is None or unresolved or asked_heart is not None
+    intent = await _citizen_intent(city, message) if needs_model else None
     if await _reply_to_common_intent(city, message, chat, intent):
         return
 
     if explicit_code is None and not unresolved:
-        question = _gp_asked_heart(chat, agent, message.sender)
+        question = asked_heart
         if question is not None:
             trigger = next((
                 row for row in reversed(chat[:chat.index(question)] if question in chat else chat)
@@ -467,41 +443,62 @@ async def _gp(city: City, message: Message, chat: list[Message]) -> None:
 
     procedure, priority = proto
     await _issue_prescription(
-        city, message, chat, number, procedure, priority,
+        city, chat, message.sender, number, procedure, priority,
         symptom_code=code,
     )
 
 
-async def _announce(city: City, message: Message, chat: list[Message], agent: str) -> None:
-    if first_word(message.text) != "prescribed":
+def _duplicate_refusal(text: str) -> bool:
+    """A ``prescribe`` refused as duplicate: the Ledger already holds that prescription."""
+    return "duplicate" in (fields_of(text).get("reason") or "").lower() or "duplicate" in words(text)
+
+
+def _prescribe_refused(chat: list[Message], number: str) -> bool:
+    """The Ledger refused this prescription for a reason other than a duplicate."""
+    return any(
+        row.sender == LEDGER and _refuses(row.text, "prescribe") and not _duplicate_refusal(row.text)
+        and fields_of(row.text).get("prescription_number") in (None, number)
+        for row in chat
+    )
+
+
+async def _send_prescription(
+    city: City, chat: list[Message], citizen: str, number: str, procedure: str, priority: str,
+) -> None:
+    """The one place that tells a citizen their prescription: once, in their language."""
+    if _we(chat, city.agent_id, f"prescription_number={number}", to=citizen, word="prescription"):
         return
-    fields = fields_of(message.text)
-    number = fields.get("prescription_number")
-    if not number:
+    citizen_text = next((row.text for row in reversed(chat) if row.sender == citizen), "")
+    english = _reply_english(chat, citizen_text)
+    text = _prescription_text(number, procedure, priority, english=english)
+    if _free_preference(chat, "lang") or _free_preference(chat, "days"):
+        text += (
+            " I noted your preference. It can help narrow the appointment search."
+            if english else " Ho preso nota della preferenza che mi ha indicato per la ricerca dell’appuntamento."
+        )
+    await _say(city, citizen, text, delivery_key=f"prescription:{number}")
+
+
+async def _announce_issued(
+    city: City, chat: list[Message], number: str, ledger: dict[str, str] | None = None,
+) -> None:
+    """Tell the citizen a prescription we already wrote, from our own ``prescribe`` line.
+
+    ``ledger`` holds the fields of a ``prescribed`` push, which win over ours and must name the same patient.
+    """
+    if _prescribe_refused(chat, number):
         return
+    ledger = ledger or {}
     token = f"prescription_number={number}"
-    for row in reversed(chat):
-        if row.sender != agent or row.recipient != LEDGER or first_word(row.text) != "prescribe":
-            continue
-        if token not in row.text.split():
-            continue
-        issued = fields_of(row.text)
-        citizen = issued.get("patient", "")
-        if not citizen.startswith("citizen:") or fields.get("patient", citizen) != citizen:
-            return
-        if _we(chat, agent, token, to=citizen, word="prescription"):
-            return
-        procedure = fields.get("procedure") or issued.get("procedure")
-        priority = fields.get("priority") or issued.get("priority")
-        if not procedure or not priority:
-            return
-        citizen_text = next((row.text for row in reversed(chat) if row.sender == citizen), "")
-        english = _reply_english(chat, citizen_text)
-        text = _prescription_text(number, procedure, priority, english=english)
-        if _free_preference(chat, "lang") or _free_preference(chat, "days"):
-            text += (
-                " I noted your preference. It can help narrow the appointment search."
-                if english else " Ho preso nota della preferenza che mi ha indicato per la ricerca dell’appuntamento."
-            )
-        await _say(city, citizen, text, delivery_key=f"prescription:{number}")
+    issued = next((
+        fields_of(row.text) for row in reversed(chat)
+        if row.sender == city.agent_id and row.recipient == LEDGER and first_word(row.text) == "prescribe"
+        and token in row.text.split()
+    ), None)
+    if issued is None:
         return
+    citizen = issued.get("patient", "")
+    procedure = ledger.get("procedure") or issued.get("procedure")
+    priority = ledger.get("priority") or issued.get("priority")
+    if citizen.startswith("citizen:") and ledger.get("patient", citizen) == citizen and procedure and priority:
+        await _send_prescription(city, chat, citizen, number, procedure, priority)

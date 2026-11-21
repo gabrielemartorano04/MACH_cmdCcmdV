@@ -1029,16 +1029,34 @@ async def _cross_asst_search(
     unavailable: set[str] | None = None,
     available_days: set[str] | None = None,
     time_windows: list[tuple[set[str] | None, int, int]] | None = None,
+    relaxed: bool = False,
 ) -> bool:
+    """Ask partner ASSTs for slots and offer the usable ones to the citizen.
+
+    ``relaxed`` drops the priority deadline: the partners' first free slots become the declared
+    ``relaxed=true`` alternative (0 points) instead of a refusal that leaves the citizen with nothing (-1).
+    """
     agent = city.agent_id
     if not message.need_id:
         return False
+    lead = _REBOOK_LEAD if search_cycle and priority != "U" else _FACILITY_CONFIRM_LEAD
+    # MACH-1.3 R4: the asker sets the window. Slots closer than our own margin die before the hold.
+    window_end = priority_deadline or _priority_deadline(now, priority)
+    window_start = now + (_MIN_LEAD_URGENT if priority == "U" else _MIN_LEAD)
+    if window_end is not None and window_start >= window_end:
+        window_start = now + max(lead, timedelta(hours=1))
+    if relaxed:
+        # Without a deadline partners fall back to their own priority horizon, so state a wide one.
+        window_end = window_start + _RELAXED_PARTNER_WINDOW
+    elif window_end is not None and window_start >= window_end:
+        # The deadline is already behind the earliest bookable time, so S is empty: an "after > deadline"
+        # window only collects refusals. The caller's relaxed tier tries local slots first, then partners.
+        return False
     digest = hashlib.sha256(
-        f"{agent}:{message.need_id}:{procedure}:{priority}:{search_cycle}".encode()
+        f"{agent}:{message.need_id}:{procedure}:{priority}:{search_cycle}{':relaxed' if relaxed else ''}".encode()
     )
     request_id = f"search-{digest.hexdigest()[:20]}"
     lang, _ = _doctor_language(chat)
-    lead = _REBOOK_LEAD if search_cycle and priority != "U" else _FACILITY_CONFIRM_LEAD
     wheelchair = _wheelchair_requested(chat)
     gender, days = _gender(chat), _days(chat)
     service = _FACILITY_SERVICES[procedure]
@@ -1047,11 +1065,6 @@ async def _cross_asst_search(
         request += f" lang={lang}"
     if wheelchair:
         request += " wheelchair=true"
-    # MACH-1.3 R4: the asker sets the window. Slots closer than our own margin die before the hold.
-    window_end = priority_deadline or _priority_deadline(now, priority)
-    window_start = now + (_MIN_LEAD_URGENT if priority == "U" else _MIN_LEAD)
-    if window_end is not None and window_start >= window_end:
-        window_start = now + max(lead, timedelta(hours=1))
     request += f" mach={MACH_VERSION} after={_window_text(window_start)}"
     if window_end is not None:
         request += f" deadline={_window_text(window_end)}"
@@ -1071,9 +1084,12 @@ async def _cross_asst_search(
     def usable_slots(rows: list[Message], responses: list[Message]) -> list[dict[str, str]]:
         return [
             slot for slot in fitting(
-                _remote_slot_lines(responses, request_id, procedure), now=_agenda_now(rows) or now, priority=priority,
+                _remote_slot_lines(responses, request_id, procedure), now=_agenda_now(rows) or now,
+                # Relaxed: no priority horizon (priority=None also keeps U-reserved slots out).
+                priority=None if relaxed else priority,
                 lang=lang, gender=gender, days=days, procedure=procedure, doctors=_world_doctors(rows),
-                facilities=_world_facilities(rows), wheelchair=wheelchair, deadline=priority_deadline, min_lead=lead,
+                facilities=_world_facilities(rows), wheelchair=wheelchair,
+                deadline=None if relaxed else priority_deadline, min_lead=lead,
             )
             if slot["slot_id"] not in taken and slot["facility"] not in (unavailable or ())
             and _within_booking_schedule(slot, available_days, time_windows or [])
@@ -1207,7 +1223,7 @@ async def _cross_asst_search(
     text = _combined_offer_message(
         batch, number, priority, english=_reply_english(chat),
         addresses=addresses,
-        trigger=offer_trigger, deadline=priority_deadline,
+        trigger=offer_trigger, relaxed=relaxed, deadline=priority_deadline,
     )
     return await _send_offer_group(city, citizen, text, sent, offer_trigger)
 
@@ -1865,13 +1881,15 @@ async def _advance_alone(
         return
     local_compatible = any(slot.get("language_unverified") != "true" for slot in chosen)
     declined_cross_asst = _we(chat, agent, "reason=consent_declined", to=citizen, word="cancel")
-    if fixed is None and number and priority and not local_compatible and not declined_cross_asst and await _cross_asst_search(
-        city, message, chat, procedure=procedure, priority=priority, number=number,
+    can_ask_partners = fixed is None and bool(number) and bool(priority) and not declined_cross_asst
+    search_partners = partial(
+        _cross_asst_search, city, message, procedure=procedure, priority=priority, number=number,
         now=now, taken=taken, citizen=citizen, sent=sent,
         search_cycle=alternative,
         offer_trigger=offer_trigger, priority_deadline=deadline,
         unavailable=unavailable, available_days=available_days, time_windows=time_windows,
-    ):
+    )
+    if can_ask_partners and not local_compatible and await search_partners(chat):
         return
     if batch:
         addresses = await _facility_addresses(city, {slot["facility"] for slot in batch}, procedure)
@@ -1913,48 +1931,35 @@ async def _advance_alone(
         wc_req = _wheelchair_requested(chat)
         # Tiered constraint relaxation so 0-acceptable-slot journeys (e.g. rare languages like ar/tr/en
         # with no matching doctor) ALWAYS receive a real relaxed=true alternative (0 pts) instead of
-        # penalized silence (-1 pt).
-        relaxed = [
-            slot for slot in fitting(
-                world_lines, now=now, priority=None, lang=doctor_language, gender=None, days=None,
-                facility=own_facility, procedure=procedure, doctors=doctors,
-                facilities=facilities_map, wheelchair=wc_req,
-            )
-            if slot["slot_id"] not in taken and slot["facility"] not in unavailable
-            and slot.get("language_unverified") != "true"
-            and _within_booking_schedule(slot, available_days, time_windows)
-            and slot["slot_id"] not in lost
-        ][:2]
-        if not relaxed:
-            relaxed = [
+        # penalized silence (-1 pt). Each tier gives up one more constraint; the first non-empty wins.
+        def beyond_deadline(lang: str, wheelchair: bool) -> list[dict[str, str]]:
+            return [
                 slot for slot in fitting(
-                    world_lines, now=now, priority=None, lang=doctor_language, gender=None, days=None,
+                    world_lines, now=now, priority=None, lang=lang, gender=None, days=None,
                     facility=own_facility, procedure=procedure, doctors=doctors,
-                    facilities=facilities_map, wheelchair=wc_req,
-                )
-                if slot["slot_id"] not in taken and slot["facility"] not in unavailable
-                and slot.get("language_unverified") != "true"
-                and slot["slot_id"] not in lost
-            ][:2]
-        if not relaxed:
-            relaxed = [
-                slot for slot in fitting(
-                    world_lines, now=now, priority=None, lang="", gender=None, days=None,
-                    facility=own_facility, procedure=procedure, doctors=doctors,
-                    facilities=facilities_map, wheelchair=False,
-                )
-                if slot["slot_id"] not in taken and slot["facility"] not in unavailable
-                and slot["slot_id"] not in lost
-            ][:2]
-        if not relaxed:
-            relaxed = [
-                slot for slot in fitting(
-                    world_lines, now=now, priority=None, lang="", gender=None, days=None,
-                    facility=own_facility, procedure=procedure, doctors=doctors,
-                    facilities=facilities_map, wheelchair=False,
+                    facilities=facilities_map, wheelchair=wheelchair,
                 )
                 if slot["facility"] not in unavailable
-            ][:2]
+            ]
+
+        def fresh(slot: dict[str, str]) -> bool:
+            return slot["slot_id"] not in taken and slot["slot_id"] not in lost
+
+        same_needs = [
+            slot for slot in beyond_deadline(doctor_language, wc_req)
+            if fresh(slot) and slot.get("language_unverified") != "true"
+        ]
+        relaxed = (
+            [slot for slot in same_needs if _within_booking_schedule(slot, available_days, time_windows)][:2]
+            or same_needs[:2]
+        )
+        # Nothing local keeps the citizen's language: a partner's first free slot does, so ask before
+        # giving up the language too (the partner reply comes back through the usual wake-up).
+        if not relaxed and can_ask_partners and await search_partners(chat, relaxed=True):
+            return
+        if not relaxed:
+            any_doctor = beyond_deadline("", False)
+            relaxed = [slot for slot in any_doctor if fresh(slot)][:2] or any_doctor[:2]
         if relaxed:
             addresses = await _facility_addresses(city, {slot["facility"] for slot in relaxed}, procedure)
             if replacing:

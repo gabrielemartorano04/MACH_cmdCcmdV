@@ -1398,7 +1398,7 @@ class EventAndCacheTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(relay.writes[(LEDGER, "prescribe")], 1)
         self.assertEqual(sum(relay.push_reads.values()), 1)
 
-    async def test_gp_acknowledges_initial_turn_before_ledger_reply(self):
+    async def test_gp_tells_citizen_in_the_same_turn_after_the_ledger_write_without_the_model(self):
         relay = PushCity()
         relay.ledger_latency = 0.1
         relay.agent("agent:gp", "gp")
@@ -1406,9 +1406,40 @@ class EventAndCacheTests(unittest.IsolatedAsyncioTestCase):
 
         await relay.dispatch(request)
         self.assertEqual(relay.writes[(LEDGER, "prescribe")], 1)
-        self.assertFalse(any(row.recipient == CITIZEN for row in relay.rows))
+        prescribe = next(i for i, row in enumerate(relay.rows) if row.text.startswith("prescribe "))
+        told = [i for i, row in enumerate(relay.rows) if row.recipient == CITIZEN]
+        self.assertEqual(len(told), 1)
+        self.assertGreater(told[0], prescribe)  # the Ledger is written first
+        self.assertTrue(relay.rows[told[0]].text.startswith("prescription "))
+        self.assertEqual(relay.llm_calls, [])  # keywords already matched the protocol
         await relay.settle()
-        self.assertTrue(any(row.recipient == CITIZEN and row.text.startswith("prescription ") for row in relay.rows))
+        self.assertEqual(len([row for row in relay.rows if row.recipient == CITIZEN]), 1)  # the push adds nothing
+
+    async def test_gp_refused_prescription_is_not_announced_again(self):
+        relay = PushCity()
+        gp = "agent:gp"
+        brain = relay.agent(gp, "gp")
+        case = "need:gp-refused"
+        answer = relay.answer
+
+        async def refuse(request):
+            if brain.first_word(request.text) == "prescribe":
+                number = brain.fields_of(request.text)["prescription_number"]
+                await relay.dispatch(relay.add(
+                    LEDGER, gp, request.need_id,
+                    f"refused op=prescribe code=SCHEMA_INVALID prescription_number={number}",
+                ))
+                return
+            await answer(request)
+
+        relay.answer = refuse
+        await relay.dispatch(relay.add(CITIZEN, gp, case, "Ho mal di schiena da settimane."))
+        await relay.settle()
+        await relay.dispatch(relay.add(CITIZEN, gp, case, "Ho mal di schiena da settimane. Mi risponde?"))
+        await relay.settle()
+        sent = [row.text for row in relay.rows if row.sender == gp and row.recipient == CITIZEN]
+        self.assertEqual(len([text for text in sent if text.startswith("prescription ")]), 1)
+        self.assertTrue(any("non ha potuto registrare" in text for text in sent))
 
     async def test_partner_valid_or_missing_consent_and_ledger_refusal(self):
         for consent in ("valid-ref", "", "denied-ref"):
@@ -2056,6 +2087,50 @@ class MachRingTests(unittest.IsolatedAsyncioTestCase):
         dates = [line for row in offered for line in row.text.splitlines() if "agenda_date=" in line]
         self.assertTrue(dates)
         self.assertTrue(all("agenda_date=2026-11-24" in line for line in dates))
+
+    async def test_partner_first_free_slot_becomes_the_relaxed_alternative(self):
+        relay = PushCity()
+        relay.auto_deliver_peers = True
+        relay.lang = "ka"  # no local doctor speaks it, so no local relaxed slot keeps the language
+        desk = relay.agent(DESK, "booking_centre")
+        relay.agent(PARTNER, "hospital")
+        relay.discoverable = [SimpleNamespace(agent_id=PARTNER, district=7, address=None)]
+        answer = relay.answer
+
+        async def partner_free_only_after_deadline(request):
+            if request.sender == PARTNER and request.text.startswith("world") and "page" in desk.fields_of(request.text):
+                late = slot(
+                    "S-LATE", "remote-doctor", date="2026-11-27T10:00:00Z",
+                    extra="doctor_lang=it/ka doctor_gender=m",
+                ).replace(FACILITY, PARTNER)
+                await relay.dispatch(relay.add(
+                    LEDGER, PARTNER, request.need_id, f"world page=1/1 procedure=VIS-FIS\n{late}",
+                ))
+                return
+            await answer(request)
+
+        relay.answer = partner_free_only_after_deadline
+        request = relay.add(CITIZEN, DESK, "need:ring-relaxed", "need.request prescription_number=RX-1 lang=ka")
+        await asyncio.wait_for(relay.dispatch(request), timeout=2)
+        await relay.settle()
+        searches = [
+            desk.fields_of(row.text) for row in relay.rows
+            if row.sender == DESK and row.recipient == PARTNER and row.text.startswith("need.request")
+        ]
+        self.assertEqual([fields["deadline"] for fields in searches], [
+            "2026-11-25T10:00",  # priority B window first
+            "2026-12-08T10:00",  # then the relaxed one: earliest bookable time + 14 days
+        ])
+        offers = [
+            row.text for row in relay.rows
+            if row.sender == DESK and row.recipient == CITIZEN and row.text.startswith("offer ")
+        ]
+        self.assertEqual(len(offers), 1)
+        self.assertIn("relaxed=true", offers[0].split())
+        self.assertIn("slot_id=S-LATE", offers[0])
+        self.assertFalse(any(
+            row.sender == DESK and row.recipient == CITIZEN and "Non ho trovato" in row.text for row in relay.rows
+        ))
 
     async def test_partner_offers_only_inside_the_asked_window(self):
         relay = PushCity()

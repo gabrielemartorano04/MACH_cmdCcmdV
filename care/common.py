@@ -171,6 +171,11 @@ _PARTNER_WAVE_WAIT_SECONDS = 1.5
 _PARTNER_SEARCH_SECONDS = 6
 
 
+# Relaxed partner search (S empty): how far past the earliest bookable time partners may offer.
+# The Ledger's own world view spans two weeks, so a wider window would not add slots.
+_RELAXED_PARTNER_WINDOW = timedelta(days=14)
+
+
 _PARTNER_RESPONSE_SECONDS = 5
 
 
