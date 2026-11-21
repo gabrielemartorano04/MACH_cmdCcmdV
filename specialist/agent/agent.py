@@ -1526,6 +1526,61 @@ _NEGATIVE_ONLY_RE = re.compile(
     re.IGNORECASE,
 )
 
+# "Cuore che batte… vorrei un parere / un controllo" is ambiguous between SYM-PALPITATIONS (B),
+# SYM-FOLLOWUP (P) and a red flag the citizen did not write. In race it cost -1 twice and -2 once,
+# and no word rule can tell them apart: ask once, then decide from the answer.
+_HEART_REQUEST_RE = re.compile(
+    r"\b(?:controll\w*|parere|consult\w*|occhiata|check(?:[- ]?up)?|opinion)\b", re.IGNORECASE,
+)
+_HEART_ROUTINE_RE = re.compile(
+    r"\b(?:routine|controll\w*|check(?:[- ]?up)?|periodic\w*|annual\w*|prevenzion\w*|preventi\w*|regular\w*)\b",
+    re.IGNORECASE,
+)
+_HEART_NOW_RE = re.compile(
+    r"\b(?:accelerat\w*|batt\w*|veloc\w*|forte|palpitazion\w*|tachicardi\w*|impazzit\w*|adesso|"
+    r"racing|pounding|fast|palpitation\w*|now)\b",
+    re.IGNORECASE,
+)
+_HEART_LEAD_RE = re.compile(r"^\s*(?:no|nope|s[iì]|yes)\b[\s,.;:!]*", re.IGNORECASE)
+_HEART_QUESTION_IT = (
+    "Per prescriverle la visita giusta: in questo momento ha dolore al petto o fatica a respirare? "
+    "Se no, mi dica se sente il cuore accelerato adesso oppure se desidera un controllo di routine."
+)
+_HEART_QUESTION_EN = (
+    "To prescribe the right visit: do you have chest pain or trouble breathing right now? "
+    "If not, tell me whether your heart is racing now or you would like a routine check-up."
+)
+
+
+def _gp_asked_heart(chat: list[Message], agent: str, citizen: str) -> Message | None:
+    """Our last message to this citizen, when it was the heart question."""
+    for row in reversed(chat):
+        if row.sender == agent and row.recipient == citizen:
+            low = row.text.lower()
+            asked = ("controllo di routine" in low or "routine check-up" in low) and (
+                "dolore al petto" in low or "chest pain" in low
+            )
+            return row if asked else None
+    return None
+
+
+def _heart_answer(text: str) -> str | None:
+    """SYM-FOLLOWUP or SYM-PALPITATIONS from the answer to the heart question; None when unclear."""
+    prose = _HEART_LEAD_RE.sub("", _prose_of(text))
+    routine = now = False
+    for clause in _subclauses(prose):
+        for pattern, kind in ((_HEART_ROUTINE_RE, "routine"), (_HEART_NOW_RE, "now")):
+            match = pattern.search(clause)
+            if match is None or _NEGATION_RE.search(clause[: match.start()]):
+                continue
+            if kind == "routine":
+                routine = True
+            else:
+                now = True
+    if routine != now:
+        return "SYM-FOLLOWUP" if routine else "SYM-PALPITATIONS"
+    return None
+
 
 def _has_dynamic_red_flag(chat: list[Message], text: str) -> bool:
     """Match any extra red-flag phrases declared by the Ledger ``world`` protocol table."""
@@ -1792,6 +1847,37 @@ async def _gp(city: City, message: Message, chat: list[Message]) -> None:
         if approved is not None:
             await _announce(city, approved, chat, agent)
         return
+
+    if explicit_code is None and not unresolved:
+        question = _gp_asked_heart(chat, agent, message.sender)
+        if question is not None:
+            trigger = next((
+                row for row in reversed(chat[:chat.index(question)] if question in chat else chat)
+                if row.sender == message.sender
+            ), None)
+            asked_at = _when(question.sent_at)
+            unanswered = asked_at is not None and datetime.now(timezone.utc) - asked_at > timedelta(minutes=10)
+            if (
+                trigger is not None and not unanswered
+                and _prose_of(trigger.text).strip().lower() == _prose_of(message.text).strip().lower()
+            ):
+                return  # a duplicate of the first message: the question is already out
+            heart = _heart_answer(message.text)
+            if heart is None:
+                llm_code = await _classify_symptom(city, message)
+                if llm_code == "EMERGENCY":
+                    await _send_emergency(city, message, chat)
+                    return
+                heart = llm_code if llm_code in {"SYM-PALPITATIONS", "SYM-FOLLOWUP"} else None
+            # Unclear answer: never ask twice, prescribe as before the question existed.
+            code = heart or _match_symptom_text(message.text) or "SYM-PALPITATIONS"
+        elif code == "SYM-PALPITATIONS" and _HEART_REQUEST_RE.search(_prose_of(message.text)):
+            if not _replied_after(chat, agent, message):
+                await _say(
+                    city, message.sender, _HEART_QUESTION_EN if english else _HEART_QUESTION_IT,
+                    delivery_key=f"heart:{message.need_id or message.msg_id}",
+                )
+            return
 
     if code is None and not unresolved and _gp_asked_red_flag(chat, agent, message.sender):
         prose = _prose_of(message.text)

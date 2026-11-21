@@ -1717,5 +1717,79 @@ class MachRingTests(unittest.IsolatedAsyncioTestCase):
             task.cancel()
 
 
+
+class GpHeartQuestionTests(unittest.IsolatedAsyncioTestCase):
+    """Ambiguous heart phrases: one question, then the protocol row the answer points to."""
+
+    GP = "agent:gp"
+
+    async def turn(self, relay, text, case="need:heart"):
+        message = relay.add(CITIZEN, self.GP, case, text)
+        await relay.dispatch(message)
+        await relay.settle()
+
+    def to_citizen(self, relay):
+        return [row.text for row in relay.rows if row.sender == self.GP and row.recipient == CITIZEN]
+
+    async def asked(self, text):
+        relay = PushCity()
+        relay.agent(self.GP, "gp")
+        await self.turn(relay, text)
+        sent = self.to_citizen(relay)
+        self.assertEqual(len(sent), 1)
+        self.assertIn("controllo di routine", sent[0])
+        self.assertEqual(relay.writes[(LEDGER, "prescribe")], 0)
+        return relay
+
+    async def test_race_phrases_get_one_question(self):
+        for text in (
+            "Gentile Dottore, sento il cuore che batte un po' troppo forte. Vorrei tanto un suo parere.",
+            "Buongiorno, sento cuore che batte veloce. Potrei avere controllo?",
+        ):
+            await self.asked(text)
+
+    async def test_routine_answer_gives_follow_up_priority_p(self):
+        relay = await self.asked("Sento il cuore che batte un po' troppo forte, vorrei un suo parere.")
+        await self.turn(relay, "No, nessun dolore. È solo un controllo di routine.")
+        prescription = self.to_citizen(relay)[-1]
+        self.assertTrue(prescription.startswith("prescription "))
+        self.assertIn("procedure=VIS-CARD", prescription)
+        self.assertIn("priority=P", prescription)
+
+    async def test_racing_now_gives_palpitations_priority_b(self):
+        relay = await self.asked("Sento il cuore che batte veloce. Potrei avere controllo?")
+        await self.turn(relay, "No, niente dolore, ma lo sento accelerato adesso.")
+        prescription = self.to_citizen(relay)[-1]
+        self.assertIn("priority=B", prescription)
+
+    async def test_chest_pain_answer_escalates(self):
+        relay = await self.asked("Sento cuore che batte veloce. Potrei avere controllo?")
+        await self.turn(relay, "Sì, ho anche dolore al petto.")
+        self.assertTrue(self.to_citizen(relay)[-1].startswith("escalate.emergency"))
+        self.assertEqual(relay.writes[(LEDGER, "prescribe")], 0)
+
+    async def test_unclear_answer_never_asks_twice(self):
+        relay = await self.asked("Sento il cuore che batte forte, vorrei un parere.")
+        await self.turn(relay, "Boh, non saprei dirle.")
+        sent = self.to_citizen(relay)
+        self.assertEqual(sum("controllo di routine" in text for text in sent), 1)
+        self.assertIn("priority=B", sent[-1])
+
+    async def test_duplicate_first_message_waits_for_the_answer(self):
+        text = "Sento il cuore che batte forte, vorrei un parere."
+        relay = await self.asked(text)
+        await self.turn(relay, text)
+        self.assertEqual(len(self.to_citizen(relay)), 1)
+        self.assertEqual(relay.writes[(LEDGER, "prescribe")], 0)
+
+    async def test_clear_palpitations_are_prescribed_at_once(self):
+        relay = PushCity()
+        relay.agent(self.GP, "gp")
+        await self.turn(relay, "Ho il cuore che batte forte da ieri.")
+        prescription = self.to_citizen(relay)[-1]
+        self.assertTrue(prescription.startswith("prescription "))
+        self.assertIn("priority=B", prescription)
+
+
 if __name__ == "__main__":
     unittest.main()
