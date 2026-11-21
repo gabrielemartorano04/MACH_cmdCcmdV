@@ -1,7 +1,7 @@
 agent_id: agent:xbmtvn6jzvyg
 team: team:cmdccmdv
 name: gp
-version: 1.0.12
+version: 1.0.13
 cap_versions:
   - "1.0"
 profiles:

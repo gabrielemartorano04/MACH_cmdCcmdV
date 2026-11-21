@@ -1,7 +1,7 @@
 agent_id: agent:cj1jfac4ev86
 team: team:cmdccmdv
 name: family_counseling
-version: 1.0.10
+version: 1.0.11
 cap_versions:
   - "1.0"
 profiles:
