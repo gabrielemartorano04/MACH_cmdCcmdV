@@ -76,6 +76,8 @@ _BOOKING_PUSH_WAIT = 0.15
 _BOOKING_HISTORY_WAIT = 0.8
 _BOOKING_HISTORY_RETRY = 0.35
 _BOOKING_HISTORY_RECHECK = 12
+_BOOKING_RECONCILE_STEPS = 8
+_BOOKING_RESUME_BATCH = 4
 _BOOKING_REPLY_WINDOW = 16 * 60
 _AGENDA_SAMPLE_TTL = 75
 _PULL_TRIES = 3
@@ -542,7 +544,7 @@ async def main(need: Need, city: City) -> None:
     if message.sender == LEDGER and first_word(message.text) == "rules":
         _record_rules(city.agent_id, message.text)
     if message.sender == LEDGER and _publish_booking_reply(city.agent_id, message):
-        await _resume_bookings(city.agent_id)
+        await _continue_bookings(city)
         return
     if _wake_waiters(city, message):
         return
@@ -584,8 +586,7 @@ async def main(need: Need, city: City) -> None:
         return
     if role == "booking_centre":
         await _booking_turn(city, message)
-        await _recheck_pending_booking_history(city)
-        await _resume_bookings(city.agent_id)
+        await _continue_bookings(city)
         return
     key = (city.agent_id, message.need_id or message.msg_id)
     async with _case_gate(_TURN_GATES, key):
@@ -2967,7 +2968,7 @@ class _BookingRead:
         self.need_id = need_id
         self.matches = matches
         self.started = time.monotonic()
-        self.checked_at = self.started
+        self.checked_at: float | None = None
         now = datetime.now(timezone.utc)
         self.sent_at = now.replace(microsecond=now.microsecond // 1000 * 1000)
         self.query_id: str | None = None
@@ -2984,6 +2985,7 @@ class _BookingWork:
         self.reads: dict[str, _BookingRead] = {}
         self.waiting: set[_BookingRead] = set()
         self.accepted: list[Message] = []
+        self.snapshot: list[Message] | None = None
         self.started = time.monotonic()
 
 
@@ -2991,7 +2993,8 @@ _BOOKING_TURN: ContextVar[bool] = ContextVar("booking_turn", default=False)
 _BOOKING_WORK: ContextVar[_BookingWork | None] = ContextVar("booking_work", default=None)
 _BOOKING_READS: OrderedDict[tuple[str, str, str | None], _BookingRead] = OrderedDict()
 _BOOKING_INFLIGHT: dict[tuple[str, str | None], set[_BookingRead]] = {}
-_BOOKING_RECONCILING: dict[tuple[str, str], asyncio.Future[None]] = {}
+_BOOKING_RECONCILING: set[str] = set()
+_BOOKING_RESUMING: set[str] = set()
 _BOOKING_DEFERRED: dict[tuple[str, str], _BookingWork] = {}
 _BOOKING_PUSH_IDS: OrderedDict[tuple[str, str], None] = OrderedDict()
 _BOOKING_RECOVERED: set[str] = set()
@@ -3060,38 +3063,38 @@ async def _booking_read(
                     _clear_booking_read(city.agent_id, read)
         work.reads[request] = read
     if not read.ready.is_set():
-        try:
-            await asyncio.wait_for(read.ready.wait(), timeout=_BOOKING_PUSH_WAIT)
-        except TimeoutError:
-            if read.need_id:
-                await _reconcile_booking_reads(city, read.need_id)
-        if not read.ready.is_set():
-            work.waiting.add(read)
+        work.waiting.add(read)
     return read.reply
 
 
-async def _reconcile_booking_reads(city: City, need_id: str, *, retry: bool = True) -> None:
-    """Share the scoped history lookup across reads waiting on the same case."""
-    origin = (city.agent_id, need_id)
-    pending = _BOOKING_RECONCILING.get(origin)
-    if pending is not None:
-        await asyncio.shield(pending)
-        return
-    done = asyncio.get_running_loop().create_future()
-    _BOOKING_RECONCILING[origin] = done
+async def _reconcile_booking_reads(city: City, read: _BookingRead) -> bool:
+    """Recover history-only replies in one turn per agent, with a bounded grace period."""
+    origin = (city.agent_id, read.need_id)
+    first_check = read.checked_at is None
+    grace = read.started + _BOOKING_PUSH_WAIT - time.monotonic()
+    if first_check and grace > 0:
+        reading = tuple(_BOOKING_INFLIGHT.get(origin, ()))
+        try:
+            async with asyncio.timeout(grace):
+                await asyncio.gather(*(item.ready.wait() for item in reading))
+        except TimeoutError:
+            pass
+    if read.ready.is_set():
+        return True
+
     try:
         async with asyncio.timeout(_BOOKING_HISTORY_WAIT):
-            for delay in ((0, _BOOKING_HISTORY_RETRY) if retry else (0,)):
+            for delay in ((0, _BOOKING_HISTORY_RETRY) if first_check else (0,)):
                 if delay:
                     await asyncio.sleep(delay)
                 reads = _BOOKING_INFLIGHT.get(origin)
-                if not reads:
-                    return
+                if not reads or read.ready.is_set():
+                    break
                 now = time.monotonic()
-                for read in reads:
-                    read.checked_at = now
+                for pending in reads:
+                    pending.checked_at = now
                 try:
-                    rows = await city.history(need_id=need_id)
+                    rows = await city.history(need_id=read.need_id)
                 except Exception as exc:
                     _LOG.debug("care.booking.history_unavailable: %s", type(exc).__name__)
                     continue
@@ -3101,29 +3104,38 @@ async def _reconcile_booking_reads(city: City, need_id: str, *, retry: bool = Tr
                         seen_queries.add(row.msg_id)
                     elif row.sender == LEDGER:
                         _publish_booking_reply(city.agent_id, row, after_queries=seen_queries)
-                if not _BOOKING_INFLIGHT.get(origin):
-                    return
     except TimeoutError:
         pass
-    finally:
-        del _BOOKING_RECONCILING[origin]
-        done.set_result(None)
+    return read.ready.is_set()
 
 
-async def _recheck_pending_booking_history(city: City) -> None:
-    """Revisit one older mailbox when a later turn runs, even without a Ledger push."""
-    if not _BOOKING_DEFERRED:
+async def _continue_bookings(city: City) -> None:
+    """Drive ready work and give history-only deliveries a separate recovery budget."""
+    agent = city.agent_id
+    await _resume_bookings(agent)
+    if agent in _BOOKING_RECONCILING or not _BOOKING_DEFERRED:
         return
-    now = time.monotonic()
-    oldest = min((
-        (read.checked_at, need_id)
-        for (agent, need_id), reads in _BOOKING_INFLIGHT.items()
-        if agent == city.agent_id and need_id is not None and (agent, need_id) not in _BOOKING_RECONCILING
-        for read in reads
-        if now - read.checked_at >= _BOOKING_HISTORY_RECHECK and now - read.started < _BOOKING_REPLY_WINDOW
-    ), default=None)
-    if oldest is not None:
-        await _reconcile_booking_reads(city, oldest[1], retry=False)
+    _BOOKING_RECONCILING.add(agent)
+    try:
+        for _ in range(_BOOKING_RECONCILE_STEPS):
+            now = time.monotonic()
+            read = min((
+                read
+                for (owner, _), work in _BOOKING_DEFERRED.items()
+                if owner == agent
+                for read in work.waiting
+                if read.need_id is not None and not read.ready.is_set()
+                and now - read.started < _BOOKING_REPLY_WINDOW
+                and (read.checked_at is None or now - read.checked_at >= _BOOKING_HISTORY_RECHECK)
+            ), key=lambda read: read.checked_at or read.started, default=None)
+            if read is None:
+                break
+            resumed = await _reconcile_booking_reads(city, read)
+            await _resume_bookings(agent)
+            if not resumed:
+                break
+    finally:
+        _BOOKING_RECONCILING.remove(agent)
 
 
 def _publish_booking_reply(
@@ -3156,22 +3168,38 @@ def _remember_booking_reply(identity: tuple[str, str]) -> None:
         _BOOKING_PUSH_IDS.popitem(last=False)
 
 
+async def _resume_booking(key: tuple[str, str], work: _BookingWork) -> None:
+    async with _case_gate(_TURN_GATES, key):
+        # A newer citizen turn can replace or withdraw the work while a callback is queued.
+        if _BOOKING_DEFERRED.get(key) is work and all(read.ready.is_set() for read in work.waiting):
+            await _advance(work.city, work.message, fixed=None, chat=work.snapshot, work=work)
+
+
 async def _resume_bookings(agent: str) -> None:
-    while True:
-        ready = []
-        now = time.monotonic()
-        for key, work in list(_BOOKING_DEFERRED.items()):
-            if now - work.started >= _BOOKING_REPLY_WINDOW:
-                del _BOOKING_DEFERRED[key]
-            elif key[0] == agent and all(read.ready.is_set() for read in work.waiting):
-                del _BOOKING_DEFERRED[key]
-                ready.append(_advance(work.city, work.message, fixed=None, work=work))
-        if not ready:
-            return
-        results = await asyncio.gather(*ready, return_exceptions=True)
-        for result in results:
-            if isinstance(result, BaseException):
-                raise result
+    if agent in _BOOKING_RESUMING:
+        return
+    _BOOKING_RESUMING.add(agent)
+    try:
+        while True:
+            ready = []
+            now = time.monotonic()
+            for key, work in list(_BOOKING_DEFERRED.items()):
+                if key[0] != agent:
+                    continue
+                if now - work.started >= _BOOKING_REPLY_WINDOW:
+                    del _BOOKING_DEFERRED[key]
+                elif all(read.ready.is_set() for read in work.waiting):
+                    ready.append(_resume_booking(key, work))
+                    if len(ready) == _BOOKING_RESUME_BATCH:
+                        break
+            if not ready:
+                return
+            results = await asyncio.gather(*ready, return_exceptions=True)
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
+    finally:
+        _BOOKING_RESUMING.remove(agent)
 
 
 async def _booking_turn(city: City, message: Message) -> None:
@@ -3179,16 +3207,23 @@ async def _booking_turn(city: City, message: Message) -> None:
     try:
         if message.sender == LEDGER:
             if message.need_id and first_word(message.text) in {"prescription", "agenda", "world", "slots"}:
+                key = (city.agent_id, message.need_id)
                 if city.agent_id not in _BOOKING_RECOVERED:
                     await _recover_bookings(city, message)
                 else:
-                    await _advance(city, message, fixed=None)
+                    async with _case_gate(_TURN_GATES, key):
+                        if key not in _BOOKING_DEFERRED:
+                            await _advance(city, message, fixed=None)
             return
         if os.environ.get("CITY_ENV") == "cloud" and message.sender.startswith("citizen:"):
             await _maybe_refresh_rules(city, message)
         key = (city.agent_id, message.need_id or message.msg_id)
         async with _case_gate(_TURN_GATES, key):
             chat = await _case_history(city, message)
+            saved = _BOOKING_DEFERRED.get(key)
+            if saved is not None:
+                # Later phases can write to the same case. Read their results before resuming.
+                saved.snapshot = None
             await _desk(city, message, chat, hold_self=False, fixed=None)
     finally:
         _BOOKING_TURN.reset(token)
@@ -3197,16 +3232,22 @@ async def _booking_turn(city: City, message: Message) -> None:
 async def _recover_bookings(city: City, message: Message) -> None:
     """Use the SDK's recent mailbox after replacement of the booking worker."""
     agent = city.agent_id
+
+    async def recover_case(context: City, inbound: Message) -> None:
+        key = (agent, inbound.need_id or inbound.msg_id)
+        async with _case_gate(_TURN_GATES, key):
+            if key not in _BOOKING_DEFERRED:
+                await _advance(context, inbound, fixed=None)
+
     async with _case_gate(_TURN_GATES, (agent, "booking-recovery")):
         if agent in _BOOKING_RECOVERED:
-            await _advance(city, message, fixed=None)
+            await recover_case(city, message)
             return
         try:
             inbox = await city.history()
         except CapError:
-            await _advance(city, message, fixed=None)
+            await recover_case(city, message)
             return
-        _BOOKING_RECOVERED.add(agent)
         cases: dict[str, list[Message]] = {}
         for row in _merge_history(inbox, [message]):
             if row.need_id:
@@ -3238,11 +3279,16 @@ async def _recover_bookings(city: City, message: Message) -> None:
             resumable.append((rebound, inbound, chat))
         for _, _, chat in resumable:
             _restore_shared_reads(agent, chat)
-        await asyncio.gather(*(
-            _advance(context, inbound, fixed=None, chat=chat) for context, inbound, chat in resumable
-        ))
-        if message.need_id not in {inbound.need_id for _, inbound, _ in resumable}:
-            await _advance(city, message, fixed=None, chat=cases.get(message.need_id))
+        # Work on the case that triggered recovery first, then bound the catch-up.
+        resumable.sort(key=lambda entry: entry[1].need_id != message.need_id)
+        if not resumable or resumable[0][1].need_id != message.need_id:
+            await recover_case(city, message)
+        for start in range(0, len(resumable), _BOOKING_RESUME_BATCH):
+            await asyncio.gather(*(
+                recover_case(context, inbound)
+                for context, inbound, _ in resumable[start:start + _BOOKING_RESUME_BATCH]
+            ))
+        _BOOKING_RECOVERED.add(agent)
 
 
 def _restore_shared_reads(agent: str, chat: list[Message]) -> None:
@@ -4018,8 +4064,17 @@ async def _advance(
                 if work is None or not work.waiting:
                     return
                 if not all(read.ready.is_set() for read in work.waiting):
+                    # No other turn touched the case under this gate. The read objects carry
+                    # correlated replies, so a push can resume without fetching the same history.
+                    work.snapshot = fresh
                     _BOOKING_DEFERRED[key] = work
                     return
+        except Exception:
+            if work is not None and (saved is not None or work.waiting):
+                # A failed send may already be in the mailbox. Reread it on retry.
+                work.snapshot = None
+                _BOOKING_DEFERRED[key] = work
+            raise
         finally:
             _BOOKING_WORK.reset(token)
 
@@ -4230,8 +4285,13 @@ async def _advance_alone(
             return
         if reply is None:
             work = _BOOKING_WORK.get()
-            if work is not None and work.waiting:
-                return
+            if work is not None:
+                prescription = work.reads.get(f"prescription prescription_number={number}")
+                if prescription in work.waiting:
+                    # Availability was speculative. A refusal or priority P can be
+                    # answered as soon as the prescription arrives.
+                    work.waiting.intersection_update({prescription})
+                    return
             await _booking_notice(
                 city, chat, citizen, "I could not verify the prescription in time. I will resume when the Ledger replies; you can also check the number."
                 if english else "Non ho ricevuto la verifica della ricetta in tempo. Riprendo alla risposta del registro; può anche controllare il numero."
