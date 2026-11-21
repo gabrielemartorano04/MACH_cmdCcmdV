@@ -1,7 +1,11 @@
 agent_id: agent:fjmvabg58gh0
 team: team:cmdccmdv
 name: specialist
+<<<<<<< Updated upstream
 version: 1.0.8
+=======
+version: 1.0.7
+>>>>>>> Stashed changes
 cap_versions:
   - "1.0"
 profiles:

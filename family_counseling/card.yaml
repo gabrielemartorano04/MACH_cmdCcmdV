@@ -1,7 +1,11 @@
 agent_id: agent:cj1jfac4ev86
 team: team:cmdccmdv
 name: family_counseling
+<<<<<<< Updated upstream
 version: 1.0.7
+=======
+version: 1.0.6
+>>>>>>> Stashed changes
 cap_versions:
   - "1.0"
 profiles:
