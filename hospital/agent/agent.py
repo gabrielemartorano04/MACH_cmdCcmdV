@@ -36,6 +36,9 @@ _MAX_PAGE = 8
 _OFFER_LIMIT = 5
 MAX_OFFER_ROUNDS = 3
 _PREFERRED_LEAD = timedelta(minutes=45)
+# Agenda runs 60x: a confirm plus a partner round trip can take 1-2 agenda hours (reason=past).
+_MIN_LEAD = timedelta(hours=1)
+_MIN_LEAD_URGENT = timedelta(minutes=30)
 _FACILITY_SERVICES = {
     "VIS-FIS": "hospital.physiatry",
     "VIS-CARD": "specialist_care.cardiology",
@@ -829,6 +832,47 @@ _BRERA_DOCTORS = {
 
 _BRERA_ACCESSIBILITY = {"agent:ndrnnjwxttmb": True}
 
+# Every ASST has the same doctors (kit, Quickstart): h1/h2/s1/s2/c1 speak the same languages everywhere
+# (verified in race: partner h1 accepted for English). Only h3 speaks the ASST's rare language, which
+# changes per ASST: h3 stays "incomplete" (unknown) unless the Ledger, a partner offer or a refusal tells us.
+_STANDARD_DOCTOR_LANGUAGES = {
+    "h1": frozenset({"it", "en"}),
+    "h2": frozenset({"it"}),
+    "s1": frozenset({"it", "en"}),
+    "s2": frozenset({"it"}),
+    "c1": frozenset({"it", "en"}),
+}
+# doctor_id -> {language: speaks?}, learnt from citizens' "reason=lang" refusals; shared by all cases.
+_LEARNED_LANGUAGES: dict[str, dict[str, bool]] = {}
+
+
+def _doctor_key(doctor_id: str) -> str:
+    return (doctor_id or "").rsplit("-", 1)[-1].lower()
+
+
+def _learn_language_refusals(chat: list[Message], agent: str, citizen: str, lang: str) -> None:
+    """A citizen cancelling an offer with reason=lang tells us that doctor does not speak their language."""
+    wanted = _service_language(lang) if lang else ""
+    if not wanted:
+        return
+    doctors = {
+        option["offer_id"]: option.get("doctor_id", "")
+        for row in chat if row.sender == agent and row.recipient == citizen
+        for option in _offer_options(row.text)
+    }
+    for row in chat:
+        if row.sender != citizen:
+            continue
+        fields = fields_of(row.text)
+        doctor_id = doctors.get(fields.get("offer_id", ""), "")
+        if not doctor_id:
+            continue
+        if fields.get("reason") == "lang":
+            _LEARNED_LANGUAGES.setdefault(doctor_id, {})[wanted] = False
+        elif first_word(row.text) == "confirm" and wanted not in {"it", "en"}:
+            # The citizen accepted this doctor: next citizens with the same rare language get it first.
+            _LEARNED_LANGUAGES.setdefault(doctor_id, {}).setdefault(wanted, True)
+
 
 class LanguageMatch(Enum):
     COMPATIBLE = 1
@@ -854,8 +898,17 @@ def _language_profile(slot: dict[str, str], doctor: dict[str, str]) -> tuple[set
     declared = _declared_languages(slot) or _declared_languages(doctor)
     if declared is not None:
         return declared
-    languages, complete, _ = _BRERA_DOCTORS.get(slot.get("doctor_id", ""), (frozenset(), False, ""))
-    return set(languages), complete
+    doctor_id = slot.get("doctor_id", "")
+    if doctor_id in _BRERA_DOCTORS:
+        languages, complete, _ = _BRERA_DOCTORS[doctor_id]
+        return set(languages), complete
+    learned = {code for code, speaks in _LEARNED_LANGUAGES.get(doctor_id, {}).items() if speaks}
+    standard = _STANDARD_DOCTOR_LANGUAGES.get(_doctor_key(doctor_id))
+    if standard is not None:
+        return set(standard) | learned, True
+    if _doctor_key(doctor_id) == "h3":
+        return {"it"} | learned, False
+    return learned, False
 
 
 def _languages(slot: dict[str, str], doctor: dict[str, str]) -> set[str]:
@@ -1003,7 +1056,8 @@ def fitting(
         end_of_day = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
         horizon = end_of_day - timedelta(microseconds=1)
     elif priority in _DEADLINE_DAYS:
-        horizon = _after_agenda_days(now, _DEADLINE_DAYS[priority])
+        # Calendar days, as the citizen checks them (weekend included): verified in race (reason=deadline).
+        horizon = now + timedelta(days=_DEADLINE_DAYS[priority])
     else:
         horizon = None
 
@@ -1027,9 +1081,12 @@ def fitting(
             continue
         if slot.get("urgent_reserve", "").lower() == "true" and priority != "U":
             continue
-        if not _weekday_slot(slot, at) or at <= now or (horizon is not None and at > horizon):
+        lead = _MIN_LEAD_URGENT if priority == "U" else _MIN_LEAD
+        if not _weekday_slot(slot, at) or at <= now + lead or (horizon is not None and at > horizon):
             continue
         doctor = (doctors or {}).get(doctor_id, {})
+        if lang and _LEARNED_LANGUAGES.get(doctor_id, {}).get(_service_language(lang)) is False:
+            continue  # a citizen with this language already refused this doctor (reason=lang)
         languages, complete = _language_profile(slot, doctor)
         language_match = _language_match(lang, languages, complete)
         if language_match is LanguageMatch.INCOMPATIBLE:
@@ -1720,6 +1777,7 @@ def _combined_offer_message(
     alternate_days_or_doctor: bool = False,
     addresses: dict[str, str] | None = None,
     trigger: str = "",
+    relaxed: bool = False,
 ) -> str:
     """Put all proposed slots in ONE message so the citizen chooses in the same turn (e19)."""
 
@@ -1733,6 +1791,20 @@ def _combined_offer_message(
         if slot.get("gender_unverified") == "true":
             details += " · doctor's gender unverified" if english else " · genere del medico da verificare"
         lines.append(f"{tokens} · {details}" if details else tokens)
+    if relaxed:
+        header = (
+            "No appointment is free within your priority deadline. This is the closest alternative, after the deadline."
+            if english else
+            "Non ci sono appuntamenti liberi entro la scadenza della sua priorità. Questa è l’alternativa più vicina, oltre la scadenza."
+        )
+        footer = (
+            "You can accept it or decline it; I will not insist."
+            if english else "Può accettarla o rifiutarla: non insisterò."
+        )
+        act = f"offer offer_trigger={trigger} relaxed=true" if trigger else "offer relaxed=true"
+        while lines and len("\n".join([act, *lines, header, footer])) > 2000:
+            lines.pop()
+        return "\n".join([act, *lines, header, footer]) if lines else ""
     if english:
         header = (
             "These appointments meet the booking requirements. Some preferences could not be confirmed."
@@ -2278,6 +2350,8 @@ async def _advance_alone(
         return
     lang = _lang(chat)
     english = lang.startswith("en")
+    requested = _booking_preference(chat, "lang")
+    _learn_language_refusals(chat, agent, citizen, requested if isinstance(requested, str) else "")
     sent = _sent(key)
     groups = _offer_groups(chat, agent, citizen)
     visible_triggers = {trigger for row in groups if (trigger := fields_of(row.text).get("offer_trigger"))}
@@ -2435,6 +2509,29 @@ async def _advance_alone(
         )
         if await _send_offer_group(city, citizen, text_out, sent, offer_trigger):
             return
+
+    already_relaxed = any(
+        row.sender == agent and row.recipient == citizen and first_word(row.text) == "offer"
+        and "relaxed=true" in row.text.split()
+        for row in chat
+    )
+    if fixed is None and priority in _DEADLINE_DAYS and not already_relaxed:
+        relaxed = [
+            slot for slot in fitting(
+                world_lines, now=now, priority=None, lang=doctor_language, gender=None, days=None,
+                facility=own_facility, procedure=procedure, doctors=doctors,
+                facilities=_world_facilities(chat), wheelchair=_wheelchair_requested(chat),
+            )
+            if slot["slot_id"] not in taken
+        ][:2]
+        if relaxed:
+            addresses = await _facility_addresses(city, {slot["facility"] for slot in relaxed}, procedure)
+            text_out = _combined_offer_message(
+                relaxed, number, priority, english=english, addresses=addresses,
+                trigger=offer_trigger, relaxed=True,
+            )
+            if await _send_offer_group(city, citizen, text_out, sent, offer_trigger):
+                return
 
     await _offer_outcome(city, chat, citizen, limit=False)
 
@@ -2838,7 +2935,7 @@ async def _on_confirm(
                 await _say(city, citizen, f"cancel offer_id={offer_id} reason=facility_unavailable {note}")
             await _advance(city, message, fixed=fixed)
             return
-        if request_id and not authorized_offer_id:
+        if request_id and not authorized_offer_id and await _read_p2(city, message, chat) is True:
             token = f"offer_id={offer_id}"
             question = _latest_cross_question(chat, agent, citizen, message.need_id)
             if question is None or fields_of(question.text).get("offer_id") != offer_id:
@@ -3105,8 +3202,34 @@ async def _facility(
         await _on_checkin(city, message, chat, reports=reports)
     elif understood(message).type == "confirm":
         await _on_confirm(city, message, chat, hold_self=hold_self)
+    elif message.sender.startswith("citizen:") and await _facility_reminder(city, message, chat):
+        return
     elif reports and message.sender.startswith("citizen:"):
         await _report_consent(city, message, chat)
+
+
+async def _facility_reminder(city: City, message: Message, chat: list[Message]) -> bool:
+    """A citizen asks the facility something else (e.g. "Which ledger_ref?"): resend the booking data."""
+    if understood(message).type in {"consent", "checkin", "confirm", "data.response"}:
+        return False
+    committed = next((
+        fields_of(row.text) for row in reversed(chat)
+        if row.sender == LEDGER and first_word(row.text) == "committed"
+        and fields_of(row.text).get("booking_id") and fields_of(row.text).get("ledger_ref")
+    ), None)
+    if committed is None:
+        return False
+    english = _lang(chat).startswith("en")
+    note = (
+        "Here are your booking details again: use them for the check-in when you arrive."
+        if english else "Le riporto i dati della prenotazione: li usi per il check-in quando arriva in struttura."
+    )
+    await _say(
+        city, message.sender,
+        f"booking.receipt booking_id={committed['booking_id']} ledger_ref={committed['ledger_ref']} {note}",
+        delivery_key=f"reminder:{message.msg_id}",
+    )
+    return True
 
 
 def _booking_of(chat: list[Message], agent: str, slot_id: str) -> tuple[str, str, str | None]:
