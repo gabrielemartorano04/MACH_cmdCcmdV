@@ -1,13 +1,5 @@
 # 🏥 Milano Agentic City Hackathon 2026 — Team cmdCcmdV (ASST Brera)
 
-
-[![Portfolio](https://img.shields.io/badge/Portfolio-gabrielemartorano04.github.io-d95d16?style=flat-square)](https://gabrielemartorano04.github.io/)
-[![Tests](https://img.shields.io/badge/Tests-133_Passing-111318?style=flat-square)](#)
-[![Architecture](https://img.shields.io/badge/Architecture-Multi--Agent_AI-262a34?style=flat-square)](#)
-[![Event](https://img.shields.io/badge/Event-Project_NANDA_48h-3f4654?style=flat-square)](#)
-
-> **Event:** Milano Agentic City Hackathon 2026 (Project NANDA Italy) · **Team:** `cmdCcmdV` (ASST Brera, Municipio 7) · **Authors:** [Davide Battista](https://github.com/davide07b-afk), [Luca Lorusso](https://github.com/Luc4Lo) & [Gabriele Martorano](https://github.com/gabrielemartorano04)
-
 This repository contains the complete multi-agent healthcare system developed by **Team `cmdCcmdV`** for the **Milano Agentic City Hackathon 2026 (MACH 2026)**. The system operates five autonomous agents representing **ASST Brera (Municipio 7)** inside a live simulated city, handling end-to-end citizen healthcare journeys—from triage and prescriptions to appointment booking, inter-ASST collaboration, check-in, and clinical reporting.
 
 * **Event:** Milano Agentic City Hackathon 2026 (MACH 2026) — [Project NANDA Italy](https://github.com/projectnandaitaly/mach-hackathon-kit)
@@ -236,12 +228,3 @@ sh API/sync.sh
 | Emergency rollback to prior image | `city rollback <agent_id> --to <version>` |
 
 > ⚠️ **Important:** Do **not** run `city init agent ...` on existing agent folders, and **never** run `city retire` during a live competition (it permanently removes the agent from the Index and stops its pods).
-
-
----
-
-<p align="center">
-  Featured in <a href="https://gabrielemartorano04.github.io/"><strong>Gabriele Martorano's Engineering Portfolio</strong></a> ·
-  <a href="https://www.linkedin.com/in/gabrielemartorano/">LinkedIn</a> ·
-  <a href="https://github.com/gabrielemartorano04">GitHub</a>
-</p>
